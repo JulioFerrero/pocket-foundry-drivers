@@ -6,10 +6,13 @@ texture 4096 wide or more, made empty with glTexImage2D, is kept as ASTC 4x4 fro
 makes a 4096x4096 RGBA texture it only draws into): each upload goes into an RGBA copy on storage beside the BC ones,
 and the 4x4 blocks it touches are encoded again, from the upload itself where it covers whole blocks, else from the
 copy, 64 rows at a time. Read back, a level is the copy; asked, it's the game's RGBA8. One a framebuffer takes after
-all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
+all goes back to RGBA from its copy. A copy from the read framebuffer into one (glCopyTexSubImage2D, how the game makes
+the icons' mipmaps without ARB_copy_image) is read and written as an upload is; whatever else the driver can't do with
+ASTC (glGenerateMipmap, glCopyTexImage2D, a level of another kind) sends the texture back to RGBA first. MG_RGBA_ASTC=0
+leaves them RGBA.
 --- a/MobileGlues-cpp/gl/bc_astc.cpp
 +++ b/MobileGlues-cpp/gl/bc_astc.cpp
-@@ -59,7 +59,8 @@
+@@ -59,7 +59,8 @@ namespace {
  #include "bc_astc_encoder.inc"
  
  // One invocation a 4x4 block. u_kind: BC1 without alpha (0) or with (1), BC2 (2) or BC3 (3) as ASTC 4x4, BC4 as EAC
@@ -19,7 +22,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
  // game's size (MG_BC_HALF), the game blocks the job's region has, across and down: each block made is the average of
  // the 2x2 of them under it (the sprites are premultiplied, so a plain average); else 0.
  const char kHeader[] = R"GLSL(#version 310 es
-@@ -314,18 +315,27 @@
+@@ -314,18 +315,27 @@ void main()
      }
      /* ASTC: one call each to the decoder and the encoder, which the driver's compiler copies wherever they're called
       * (a second ASTC encoder took a Mali-G610 1.2 s and 300 MB more to compile, as the game started) */
@@ -39,7 +42,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +        for (uint t = 0u; t < 16u; t++) {
 +            uint w = src.w[s + t];
 +            g_px[t] = ivec4(int(w & 255u), int((w >> 8) & 255u), int((w >> 16) & 255u), int(w >> 24));
-+        }
+         }
 +    } else {
 +        ivec4 sum[16];
 +        for (uint t = 0u; t < 16u; t++) sum[t] = ivec4(0);
@@ -50,14 +53,14 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +                uint k = (2u * d.y + ((t >> 2u) >> 1u)) * 4u + 2u * d.x + ((t & 3u) >> 1u);
 +                sum[k] += g_px[t];
 +            }
-         }
++        }
 +        for (uint t = 0u; t < 16u && halved; t++) g_px[t] = (sum[t] + 2) / 4;
      }
 -    for (uint t = 0u; t < 16u && halved; t++) g_px[t] = (sum[t] + 2) / 4;
      uint o = u_dst + 4u * i;
      uvec4 b = astc_encode(~0u, false);
      dst.w[o] = b.x;
-@@ -350,13 +360,15 @@
+@@ -350,13 +360,15 @@ unsigned kind_of(GLenum bc) {
          return 4;
      case GL_COMPRESSED_RG_RGTC2:
          return 5;
@@ -74,7 +77,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
  size_t out_bytes_of(unsigned kind) { return kind == 4 ? 8 : 16; }
  
  // A block of [format] that decodes to nothing: ASTC's void-extent transparent black (zeros would be its error colour),
-@@ -885,6 +897,8 @@
+@@ -885,6 +897,8 @@ GLenum mg_astc_for(GLenum bc) {
          return eac != 0 ? GL_COMPRESSED_R11_EAC : 0;
      case GL_COMPRESSED_RG_RGTC2:
          return eac != 0 ? GL_COMPRESSED_RG11_EAC : 0;
@@ -83,7 +86,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
      default:
          return 0;
      }
-@@ -1146,7 +1160,7 @@
+@@ -1146,7 +1160,7 @@ bool mg_astc_upload(GLenum target, GLint level, GLint gx, GLint gy, GLsizei gwid
      // Kept at half the game's size (halve): x, y, width and height are what's stored, each block the average of the
      // 2x2 the game gave under it. An upload's region starts on an even block: bc_shadow.cpp widens it to one.
      GLsizei level_w = gwidth, level_h = gheight;
@@ -102,7 +105,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
  #include <mutex>
  #include <utility>
  #include <vector>
-@@ -107,6 +108,7 @@
+@@ -107,6 +108,7 @@ int block_bytes(GLenum format) {
  }
  
  size_t level_size(const Level& l) {
@@ -110,12 +113,10 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
      return (size_t)((l.width + 3) / 4) * ((l.height + 3) / 4) * block_bytes(l.format);
  }
  
-@@ -700,12 +702,207 @@
-     GLES.glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
-     GLES.glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
+@@ -702,10 +704,275 @@ void upload_decoded(GLenum target, GLint level, GLint x, GLint y, GLsizei width,
      GLES.glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
-+}
-+
+ }
+ 
 +// Big RGBA textures kept as ASTC 4x4 (MG_RGBA_ASTC=0 leaves them RGBA). Factorio keeps its icons uncompressed ("not-
 +// compressed"): an RGBA8 atlas 8192 wide and its mipmaps, made empty and filled from memory, a sprite at a time
 +// anywhere, never drawn into. As ASTC it's a quarter of the memory: each upload goes into an RGBA copy on storage, and
@@ -154,27 +155,41 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +        }
 +    }
 +    return true;
- }
- 
-+// [texture]'s levels kept as ASTC, back to RGBA from their copies: it's drawn into. Under [lock].
-+void rgba_back(GLuint texture) {
++}
++
++// Pixel transfers to and from tightly packed client memory while it lives; the game's pack and unpack state after.
++struct ClientPixels {
++    static constexpr GLenum kStore[8] = {GL_PACK_ROW_LENGTH,   GL_PACK_SKIP_ROWS,   GL_PACK_SKIP_PIXELS,   GL_PACK_ALIGNMENT,
++                                         GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_ALIGNMENT};
++    GLint pack = 0, unpack = 0, store[8] = {};
++    ClientPixels() {
++        GLES.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
++        GLES.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
++        for (int i = 0; i < 8; i++) {
++            GLES.glGetIntegerv(kStore[i], &store[i]);
++            GLES.glPixelStorei(kStore[i], i % 4 == 3 ? 1 : 0);
++        }
++        GLES.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++        GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++    }
++    ~ClientPixels() {
++        for (int i = 0; i < 8; i++) GLES.glPixelStorei(kStore[i], store[i]);
++        GLES.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
++        GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
++    }
++};
++
++// [texture]'s levels kept as ASTC, back to RGBA from their copies, for [why]: something only an RGBA texture can take.
++// Under [lock].
++void rgba_back(GLuint texture, const char* why) {
 +    for (auto it = rgba_pending.lower_bound({texture, -1}); it != rgba_pending.end() && it->first.first == texture;)
 +        it = rgba_pending.erase(it);
 +    if (!rgba_textures.erase(texture)) return;
 +    mg_astc_flush_for(texture, -1);
-+    GLint bound = 0, unpack = 0, row_length = 0, skip_rows = 0, skip_pixels = 0, alignment = 4;
++    GLint bound = 0;
 +    GLES.glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-+    GLES.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
-+    GLES.glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
-+    GLES.glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
-+    GLES.glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
-+    GLES.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
++    ClientPixels client;
 +    GLES.glBindTexture(GL_TEXTURE_2D, texture);
-+    GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-+    GLES.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-+    GLES.glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-+    GLES.glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-+    GLES.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 +    for (auto it = shadows.lower_bound({texture, -1}); it != shadows.end() && it->first.first == texture;) {
 +        if (it->second.format != GL_RGBA8) { ++it; continue; }
 +        std::vector<uint8_t> texels;
@@ -183,13 +198,8 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +                          GL_UNSIGNED_BYTE, texels.data());
 +        it = shadows.erase(it);
 +    }
-+    fprintf(stderr, "MobileGlues: texture %u is drawn into: back to RGBA from its copy\n", texture);
++    fprintf(stderr, "MobileGlues: texture %u %s: back to RGBA from its copy\n", texture, why);
 +    GLES.glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-+    GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
-+    GLES.glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
-+    GLES.glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
-+    GLES.glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
-+    GLES.glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
 +}
 +
 +// [texture]'s [level], the bound texture's, made again as an empty ASTC level with an RGBA copy. Under [lock].
@@ -208,27 +218,46 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
  
  extern "C" {
  
-+// glTexImage2D of an empty RGBA8 level of a big texture (rgba_textures): made as ASTC here. False leaves it to the
-+// driver.
++bool mg_rgba_sub_image(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
++
++// glTexImage2D of a level of a big RGBA8 texture (rgba_textures): made as ASTC here, and its texels, if it's given
++// any, written as an upload is. False leaves it to the driver.
 +bool mg_rgba_image(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLenum format,
 +                   GLenum type, const void* pixels) {
-+    if (target != GL_TEXTURE_2D || pixels || (internalformat != GL_RGBA && internalformat != GL_RGBA8) ||
-+        format != GL_RGBA || type != GL_UNSIGNED_BYTE || !rgba_wanted())
-+        return false;
++    if (target != GL_TEXTURE_2D || !rgba_wanted()) return false;
 +    GLint unpack = 0;
 +    GLES.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
-+    if (unpack) return false;   // pixels is an offset into it: not empty
++    const bool empty = !pixels && !unpack;   // with an unpack buffer, pixels is an offset into it
++    const bool rgba =
++        (internalformat == GL_RGBA || internalformat == GL_RGBA8) && format == GL_RGBA && type == GL_UNSIGNED_BYTE;
 +    const GLuint texture = bound_2d();
-+    std::lock_guard<std::mutex> guard(lock);
-+    rgba_pending.erase({texture, level});
-+    if (level == 0 && width < RGBA_FROM) {
-+        rgba_back(texture);
++    {
++        std::lock_guard<std::mutex> guard(lock);
++        rgba_pending.erase({texture, level});
++        if (!rgba || (level == 0 && width < RGBA_FROM)) {
++            // Every level of a texture is one kind, and this one is no longer RGBA8 8192 wide.
++            rgba_back(texture, "is made again as another kind");
++            return false;
++        }
++        if (!rgba_textures.count(texture)) {
++            // Not kept as ASTC until it's uploaded to: made as the game asked, for now. One made with its texels
++            // stays RGBA, all its levels.
++            if (!empty) rgba_back(texture, "is made with its texels");
++            else if (level == 0 || rgba_pending.count({texture, 0})) rgba_pending[{texture, level}] = {width, height};
++            return false;
++        }
++        if (!rgba_level(texture, level, width, height)) {
++            rgba_back(texture, "has a level the driver won't make as ASTC");
++            return false;
++        }
++        if (empty) return true;
++    }
++    if (!mg_rgba_sub_image(target, level, 0, 0, width, height, format, type, pixels)) {
++        std::lock_guard<std::mutex> guard(lock);
++        rgba_back(texture, "has a level that can't be written as ASTC");
 +        return false;
 +    }
-+    if (rgba_textures.count(texture)) return rgba_level(texture, level, width, height);
-+    // Not kept as ASTC until it's uploaded to: made as the game asked, for now.
-+    if (level == 0 || rgba_pending.count({texture, 0})) rgba_pending[{texture, level}] = {width, height};
-+    return false;
++    return true;
 +}
 +
 +// glTexSubImage2D into a level kept as ASTC: into its copy, and the blocks it touches encoded again, 64 rows at a
@@ -246,13 +275,13 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +            it = rgba_pending.erase(it);
 +        }
 +        if (all) rgba_textures.insert(texture);
-+        else rgba_back(texture);
++        else rgba_back(texture, "has a level the driver won't make as ASTC");
 +    }
 +    auto found = shadows.find({texture, level});
 +    if (found == shadows.end() || found->second.format != GL_RGBA8) return false;
 +    if (format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
 +        // Not what the copy holds: the texture goes back to RGBA, and the driver takes it.
-+        rgba_back(texture);
++        rgba_back(texture, "is uploaded to in another format");
 +        return false;
 +    }
 +    Level& l = found->second;
@@ -311,14 +340,56 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +void mg_rgba_attach(GLuint texture) {
 +    if (!texture) return;
 +    std::lock_guard<std::mutex> guard(lock);
-+    rgba_back(texture);
++    rgba_back(texture, "is drawn into");
++}
++
++// glCopyTexSubImage2D into a level kept as ASTC, which the driver can't copy into: the read framebuffer's texels,
++// written as an upload is. Factorio makes its icons' mipmaps that way, drawing each into a 2048x2048 texture and copying
++// it over (ARB_copy_image is missing); left to the driver, they stayed empty, and the GUI, drawn small on a 1650x720
++// screen, vanished (Redmi 12C, Pocket Foundry #99). False leaves it to the driver.
++bool mg_rgba_copy_sub_image(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
++                            GLsizei height) {
++    if (target != GL_TEXTURE_2D || width <= 0 || height <= 0) return false;
++    const GLuint texture = bound_2d();
++    {
++        std::lock_guard<std::mutex> guard(lock);
++        if (!rgba_textures.count(texture) && !rgba_pending.count({texture, level})) return false;
++    }
++    std::vector<uint8_t> texels((size_t)width * height * 4);
++    bool written = false;
++    {
++        ClientPixels client;
++        while (GLES.glGetError() != GL_NO_ERROR) {}
++        GLES.glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
++        if (GLES.glGetError() == GL_NO_ERROR)
++            written = mg_rgba_sub_image(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
++                                        texels.data());
++    }
++    static std::set<std::pair<GLuint, GLint>> told;
++    std::lock_guard<std::mutex> guard(lock);
++    if (!written) {
++        rgba_back(texture, "is copied into from what can't be read as RGBA8");
++        return false;
++    }
++    if (told.insert({texture, level}).second)
++        fprintf(stderr, "MobileGlues: texture %u level %d copied into from the read framebuffer: written as ASTC\n",
++                texture, level);
++    return true;
++}
++
++// The bound texture about to be given to the driver for what it can't do with ASTC, [why] (glGenerateMipmap, or
++// glCopyTexImage2D, which makes a level of the framebuffer's kind): one kept as ASTC goes back to RGBA first.
++void mg_rgba_by_driver(GLenum target, const char* why) {
++    if (target != GL_TEXTURE_2D) return;
++    std::lock_guard<std::mutex> guard(lock);
++    rgba_back(bound_2d(), why);
 +}
 +
 +
  GLAPI GLAPIENTRY void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
                              GLint border, GLsizei imageSize, const void* data) {
      LOG()
-@@ -831,6 +1028,14 @@
+@@ -831,6 +1098,14 @@ bool mg_bc_level_parameter(GLenum target, GLint level, GLenum pname, GLint* para
      if (pname != GL_TEXTURE_COMPRESSED_IMAGE_SIZE && pname != GL_TEXTURE_COMPRESSED &&
          pname != GL_TEXTURE_INTERNAL_FORMAT) return false;
      std::lock_guard<std::mutex> guard(lock);
@@ -333,7 +404,7 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
      auto found = target == GL_TEXTURE_2D ? shadows.find({bound_2d(), level}) : shadows.end();
      const bool compressed = found != shadows.end();
      // A decoded texture is RGBA8 to the driver and still what the game made it.
-@@ -859,6 +1064,19 @@
+@@ -859,6 +1134,19 @@ bool mg_bc_get_tex_image(GLenum target, GLint level, GLenum format, GLenum type,
                  format, type);
      }
      if (target != GL_TEXTURE_2D || type != GL_UNSIGNED_BYTE) return false;
@@ -353,10 +424,11 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
      Level copy;
      std::vector<uint8_t> blocks;
      {
-@@ -898,6 +1116,15 @@
+@@ -897,6 +1185,15 @@ bool mg_bc_get_tex_image(GLenum target, GLint level, GLenum format, GLenum type,
+ void mg_bc_forget(GLsizei n, const GLuint* textures) {
      for (GLsizei i = 0; i < n; i++) mg_astc_flush_for(textures[i], -1);
      for (GLsizei i = 0; i < n; i++) mg_half_forget(textures[i], -1);
-     {
++    {
 +        std::lock_guard<std::mutex> guard(lock);
 +        for (GLsizei i = 0; i < n; i++) {
 +            rgba_textures.erase(textures[i]);
@@ -365,50 +437,12 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
 +                it = rgba_pending.erase(it);
 +        }
 +    }
-+    {
+     {
          std::lock_guard<std::mutex> guard(made_lock);
          for (GLsizei i = 0; i < n; i++)
-             for (auto it = made.lower_bound({textures[i], -1}); it != made.end() && it->first.first == textures[i];) {
---- a/MobileGlues-cpp/gl/texture.cpp
-+++ b/MobileGlues-cpp/gl/texture.cpp
-@@ -886,11 +886,14 @@
- extern "C" void mg_bc_storage_format(GLenum*);
- extern "C" void mg_bc_image_format(GLint*, GLenum*, GLenum*, const void*);
- extern "C" bool mg_bc_compressed_image(GLenum, GLint, GLint, GLsizei, GLsizei, const void*);
-+extern "C" bool mg_rgba_image(GLenum, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
-+extern "C" bool mg_rgba_sub_image(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
- extern "C" void mg_tex_made(const char*, GLenum, GLint, GLint, GLenum, GLenum, GLsizei, GLsizei, GLenum);
- void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border,
-                   GLenum format, GLenum type, const GLvoid* pixels) {
-     mg_bc_forget_level(target, level);
-     const GLint requested = internalFormat;
-+    const GLenum requested_format = format, requested_type = type;
-     mg_bc_image_format(&internalFormat, &format, &type, pixels);
-     LOG()
-     LOG_D("mg_glTexImage2D,target: %s,level: %d,internalFormat: %s->%s,width: "
-@@ -958,7 +961,9 @@
- 
-     // An empty BC level kept as ASTC is made there (bc_shadow.cpp). The driver's answer is logged when it fails or
-     // the level is big, and kept for the game, after any an earlier call left.
--    if (!mg_bc_compressed_image(target, level, requested, width, height, pixels)) {
-+    // So is an empty level of a big RGBA texture, the game's icons, kept as ASTC (bc_shadow.cpp, mg_rgba_image).
-+    if (!mg_bc_compressed_image(target, level, requested, width, height, pixels) &&
-+        !mg_rgba_image(target, level, requested, width, height, requested_format, requested_type, pixels)) {
-         const GLenum earlier = GLES.glGetError();
-         GLES.glTexImage2D(target, level, internalFormat, width, height, border, format, type, fix.pixels);
-         const GLenum error = GLES.glGetError();
-@@ -1483,6 +1488,8 @@
- void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
-                      GLenum format, GLenum type, const void* pixels) {
-     LOG()
-+    // Into a level kept as ASTC (mg_rgba_image): its copy and blocks.
-+    if (mg_rgba_sub_image(target, level, xoffset, yoffset, width, height, format, type, pixels)) return;
- 
-     LOG_D("glTexSubImage2D, target = %s, level = %d, xoffset = %d, yoffset = %d, "
-           "width = %d, height = %d, format = %s, type = %s, pixels = 0x%x",
 --- a/MobileGlues-cpp/gl/framebuffer.cpp
 +++ b/MobileGlues-cpp/gl/framebuffer.cpp
-@@ -293,11 +293,15 @@
+@@ -293,11 +293,15 @@ void reattach(GLenum target, GLenum attachment, const attachment_t& a) {
      }
  }
  
@@ -424,3 +458,72 @@ all goes back to RGBA from its copy. MG_RGBA_ASTC=0 leaves them RGBA.
      // Kind rather than a made-up GL_TEXTURE_2D. This entry point attaches the
      // whole texture, whatever its target is, and recording it as a 2D attachment
      // meant a replay re-attached an array or 3D texture as if it were flat.
+--- a/MobileGlues-cpp/gl/gl_native.cpp
++++ b/MobileGlues-cpp/gl/gl_native.cpp
+@@ -65,7 +65,9 @@ NATIVE_FUNCTION_HEAD(void, glFlush) NATIVE_FUNCTION_END_NO_RETURN(void, glFlush)
+ //NATIVE_FUNCTION_HEAD(void, glFramebufferTexture2D, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) NATIVE_FUNCTION_END_NO_RETURN(void, glFramebufferTexture2D, target,attachment,textarget,texture,level)
+ NATIVE_FUNCTION_HEAD(void, glFrontFace, GLenum mode) NATIVE_FUNCTION_END_NO_RETURN(void, glFrontFace, mode)
+ //NATIVE_FUNCTION_HEAD(void, glGenBuffers, GLsizei n, GLuint *buffers) NATIVE_FUNCTION_END_NO_RETURN(void, glGenBuffers, n,buffers)
+-NATIVE_FUNCTION_HEAD(void, glGenerateMipmap, GLenum target) NATIVE_FUNCTION_END_NO_RETURN(void, glGenerateMipmap, target)
++extern "C" void mg_rgba_by_driver(GLenum, const char*);
++// A texture kept as ASTC (the game's icons, bc_shadow.cpp) goes back to RGBA first: the driver can't make mipmaps of it.
++NATIVE_FUNCTION_HEAD(void, glGenerateMipmap, GLenum target) mg_rgba_by_driver(target, "has its mipmaps made by the driver"); NATIVE_FUNCTION_END_NO_RETURN(void, glGenerateMipmap, target)
+ NATIVE_FUNCTION_HEAD(void, glGenFramebuffers, GLsizei n, GLuint *framebuffers) NATIVE_FUNCTION_END_NO_RETURN(void, glGenFramebuffers, n,framebuffers)
+ NATIVE_FUNCTION_HEAD(void, glGenRenderbuffers, GLsizei n, GLuint *renderbuffers) NATIVE_FUNCTION_END_NO_RETURN(void, glGenRenderbuffers, n,renderbuffers)
+ NATIVE_FUNCTION_HEAD(void, glGenTextures, GLsizei n, GLuint *textures) NATIVE_FUNCTION_END_NO_RETURN(void, glGenTextures, n,textures)
+--- a/MobileGlues-cpp/gl/texture.cpp
++++ b/MobileGlues-cpp/gl/texture.cpp
+@@ -886,11 +886,16 @@ extern "C" void mg_bc_forget_level(GLenum, GLint);
+ extern "C" void mg_bc_storage_format(GLenum*);
+ extern "C" void mg_bc_image_format(GLint*, GLenum*, GLenum*, const void*);
+ extern "C" bool mg_bc_compressed_image(GLenum, GLint, GLint, GLsizei, GLsizei, const void*);
++extern "C" bool mg_rgba_image(GLenum, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
++extern "C" bool mg_rgba_sub_image(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
++extern "C" bool mg_rgba_copy_sub_image(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
++extern "C" void mg_rgba_by_driver(GLenum, const char*);
+ extern "C" void mg_tex_made(const char*, GLenum, GLint, GLint, GLenum, GLenum, GLsizei, GLsizei, GLenum);
+ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border,
+                   GLenum format, GLenum type, const GLvoid* pixels) {
+     mg_bc_forget_level(target, level);
+     const GLint requested = internalFormat;
++    const GLenum requested_format = format, requested_type = type;
+     mg_bc_image_format(&internalFormat, &format, &type, pixels);
+     LOG()
+     LOG_D("mg_glTexImage2D,target: %s,level: %d,internalFormat: %s->%s,width: "
+@@ -958,7 +963,9 @@ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
+ 
+     // An empty BC level kept as ASTC is made there (bc_shadow.cpp). The driver's answer is logged when it fails or
+     // the level is big, and kept for the game, after any an earlier call left.
+-    if (!mg_bc_compressed_image(target, level, requested, width, height, pixels)) {
++    // So is an empty level of a big RGBA texture, the game's icons, kept as ASTC (bc_shadow.cpp, mg_rgba_image).
++    if (!mg_bc_compressed_image(target, level, requested, width, height, pixels) &&
++        !mg_rgba_image(target, level, requested, width, height, requested_format, requested_type, pixels)) {
+         const GLenum earlier = GLES.glGetError();
+         GLES.glTexImage2D(target, level, internalFormat, width, height, border, format, type, fix.pixels);
+         const GLenum error = GLES.glGetError();
+@@ -1184,6 +1191,7 @@ static GLenum get_binding_for_target(GLenum target) {
+ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalFormat, GLint x, GLint y, GLsizei width,
+                       GLsizei height, GLint border) {
+     LOG()
++    mg_rgba_by_driver(target, "has a level made from the framebuffer");
+ 
+     // The source is the read framebuffer; under FSR1 that has to be the render
+     // target, not the surface. Matters most on the depth path below, whose depth
+@@ -1275,6 +1283,8 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
+     LOG()
+     // Same as glCopyTexImage2D: read from where the frame really is.
+     mg_fsr_read_scope_t fsr_read;
++    // Into a level kept as ASTC (the game's icons, bc_shadow.cpp): read here, written as an upload is.
++    if (mg_rgba_copy_sub_image(target, level, xoffset, yoffset, x, y, width, height)) return;
+ 
+     // The only thing this format decides is depth versus colour, and every entry
+     // point that allocates a level records the format on the object. Asking the
+@@ -1483,6 +1493,8 @@ void glTexParameteriv(GLenum target, GLenum pname, const GLint* params) {
+ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
+                      GLenum format, GLenum type, const void* pixels) {
+     LOG()
++    // Into a level kept as ASTC (mg_rgba_image): its copy and blocks.
++    if (mg_rgba_sub_image(target, level, xoffset, yoffset, width, height, format, type, pixels)) return;
+ 
+     LOG_D("glTexSubImage2D, target = %s, level = %d, xoffset = %d, yoffset = %d, "
+           "width = %d, height = %d, format = %s, type = %s, pixels = 0x%x",
