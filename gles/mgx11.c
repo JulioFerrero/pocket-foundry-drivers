@@ -3,7 +3,8 @@
  * through libhybris. libhybris has no X11 window surfaces, so a window surface here is a pbuffer of the window's
  * size. At every eglSwapBuffers the GPU copies it into one of three Android hardware buffers, which the X server
  * (Termux:X11) took once over DRI3, as libhybris's Vulkan swapchain does in the app (runtime/hybris/patches/0001),
- * and shows as they are (flips them in); without them, the CPU copies it with XPutImage. Everything else goes to
+ * and shows as they are (flips them in): RGBX buffers holding X11's BGRX bytes, as its own screen's. Without them,
+ * the CPU copies it with XPutImage. Everything else goes to
  * MobileGlues' EGL (MG_LIBRARY). */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -77,6 +78,8 @@ struct window_surface {
     int dri3;
     void *buffers[3], *images[3];
     unsigned textures[3], framebuffers[3];
+    /* The frame copied out of the pbuffer, which draw_swapped draws into a buffer. */
+    unsigned frame_texture, frame_framebuffer, program, vertex_array;
     uint32_t pixmaps[3];
     unsigned stride;
     /* A frame goes to the X server once the GPU has drawn it, a frame later, so the CPU and GPU overlap. */
@@ -267,8 +270,11 @@ typedef struct {
     uint32_t stride, rfu0;
     uint64_t rfu1;
 } AHardwareBuffer_Desc;
-/* The X server reads the buffer as its own BGRA. */
-#define AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM 5
+/* The X server reads an RGBX buffer as it does its own screen's, X11's BGRX bytes, and shows it with red and blue
+ * swapped back, as the hardware buffers libhybris's Vulkan swapchain fills (runtime/hybris/patches/0001). A BGRA one
+ * it would show as it is, but on a Galaxy S24 FE (Xclipse 940, Samsung's ANGLE) the game came out with red and blue
+ * swapped in those (Pocket Foundry #102): RGBX is the plain RGBA8 every driver has, and the swap is ours. */
+#define AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM 2
 #define AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN 3ULL
 #define AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN (3ULL << 4)
 #define AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
@@ -284,6 +290,24 @@ typedef struct {
 #define GL_SCISSOR_TEST 0x0C11
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_NEAREST 0x2600
+#define GL_RGBA8 0x8058
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_VERTEX_ARRAY_BINDING 0x85B5
+#define GL_ACTIVE_TEXTURE 0x84E0
+#define GL_TEXTURE0 0x84C0
+#define GL_SAMPLER_BINDING 0x8919
+#define GL_VIEWPORT 0x0BA2
+#define GL_BLEND 0x0BE2
+#define GL_CULL_FACE 0x0B44
+#define GL_RASTERIZER_DISCARD 0x8C89
+#define GL_COLOR_WRITEMASK 0x0C23
+#define GL_TRIANGLES 0x0004
 /* The X server's DRI3 reads an Android hardware buffer from a socket passed as the buffer's fd. */
 static const uint64_t AHARDWAREBUFFER_SOCKET_FD = 1255;
 
@@ -321,6 +345,27 @@ static struct {
     void (*get_float)(unsigned, float *);
     void (*get_boolean)(unsigned, unsigned char *);
     void (*color_mask)(unsigned char, unsigned char, unsigned char, unsigned char);
+    void (*tex_storage)(unsigned, int, unsigned, int, int);
+    void (*tex_parameter)(unsigned, unsigned, int);
+    unsigned (*create_shader)(unsigned);
+    void (*shader_source)(unsigned, int, const char *const *, const int *);
+    void (*compile_shader)(unsigned);
+    void (*get_shader)(unsigned, unsigned, int *);
+    void (*shader_log)(unsigned, int, int *, char *);
+    void (*delete_shader)(unsigned);
+    unsigned (*create_program)(void);
+    void (*attach_shader)(unsigned, unsigned);
+    void (*link_program)(unsigned);
+    void (*get_program)(unsigned, unsigned, int *);
+    void (*delete_program)(unsigned);
+    void (*use_program)(unsigned);
+    void (*gen_vertex_arrays)(int, unsigned *);
+    void (*delete_vertex_arrays)(int, const unsigned *);
+    void (*bind_vertex_array)(unsigned);
+    void (*bind_sampler)(unsigned, unsigned);
+    void (*active_texture)(unsigned);
+    void (*viewport)(int, int, int, int);
+    void (*draw_arrays)(unsigned, int, int);
     xcb_connection_t *xcb;
 } hw;
 
@@ -345,7 +390,7 @@ static int load_hw(void)
     *(void **)&hw.create_image = egl_proc("eglCreateImageKHR");
     *(void **)&hw.destroy_image = egl_proc("eglDestroyImageKHR");
     *(void **)&hw.image_texture = egl_proc("glEGLImageTargetTexture2DOES");
-#define GLES(field, name) *(void **)&hw.field = dlsym(gles, name)
+#define GLES(field, name) if (!(*(void **)&hw.field = dlsym(gles, name))) *(void **)&hw.field = egl_proc(name)
     GLES(gen_textures, "glGenTextures");
     GLES(delete_textures, "glDeleteTextures");
     GLES(bind_texture, "glBindTexture");
@@ -370,6 +415,27 @@ static int load_hw(void)
     GLES(get_float, "glGetFloatv");
     GLES(get_boolean, "glGetBooleanv");
     GLES(color_mask, "glColorMask");
+    GLES(tex_storage, "glTexStorage2D");
+    GLES(tex_parameter, "glTexParameteri");
+    GLES(create_shader, "glCreateShader");
+    GLES(shader_source, "glShaderSource");
+    GLES(compile_shader, "glCompileShader");
+    GLES(get_shader, "glGetShaderiv");
+    GLES(shader_log, "glGetShaderInfoLog");
+    GLES(delete_shader, "glDeleteShader");
+    GLES(create_program, "glCreateProgram");
+    GLES(attach_shader, "glAttachShader");
+    GLES(link_program, "glLinkProgram");
+    GLES(get_program, "glGetProgramiv");
+    GLES(delete_program, "glDeleteProgram");
+    GLES(use_program, "glUseProgram");
+    GLES(gen_vertex_arrays, "glGenVertexArrays");
+    GLES(delete_vertex_arrays, "glDeleteVertexArrays");
+    GLES(bind_vertex_array, "glBindVertexArray");
+    GLES(bind_sampler, "glBindSampler");
+    GLES(active_texture, "glActiveTexture");
+    GLES(viewport, "glViewport");
+    GLES(draw_arrays, "glDrawArrays");
     void **all = (void **)&hw.allocate;
     for (void **f = all; f < (void **)&hw.xcb; f++)
         if (!*f) { fprintf(stderr, "mgx11: a hardware buffer function is missing (%d)\n", (int)(f - all)); return 0; }
@@ -404,7 +470,83 @@ static void release_buffers(struct window_surface *s)
         s->pixmaps[i] = s->framebuffers[i] = s->textures[i] = 0;
         s->images[i] = s->buffers[i] = NULL;
     }
+    if (s->frame_framebuffer) hw.delete_framebuffers(1, &s->frame_framebuffer);
+    if (s->frame_texture) hw.delete_textures(1, &s->frame_texture);
+    if (s->program) hw.delete_program(s->program);
+    if (s->vertex_array) hw.delete_vertex_arrays(1, &s->vertex_array);
+    s->frame_framebuffer = s->frame_texture = s->program = s->vertex_array = 0;
     if (hw.xcb) xcb_flush(hw.xcb);
+}
+
+static unsigned shader(unsigned kind, const char *source)
+{
+    unsigned made = hw.create_shader(kind);
+    hw.shader_source(made, 1, &source, NULL);
+    hw.compile_shader(made);
+    int compiled = 0;
+    hw.get_shader(made, GL_COMPILE_STATUS, &compiled);
+    if (compiled) return made;
+    char log[512] = "";
+    hw.shader_log(made, sizeof log, NULL, log);
+    fprintf(stderr, "mgx11: a shader didn't compile: %s\n", log);
+    hw.delete_shader(made);
+    return 0;
+}
+
+/* Draws the frame texel for texel with red and blue swapped: one triangle over the whole buffer, from the vertex's
+ * number, so no vertex buffer. */
+static unsigned swap_program(void)
+{
+    static const char *vertex = "#version 300 es\n"
+        "void main() {\n"
+        "    gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fragment = "#version 300 es\n"
+        "precision mediump float;\n"
+        "uniform mediump sampler2D frame;\n"
+        "out vec4 color;\n"
+        "void main() {\n"
+        "    color = texelFetch(frame, ivec2(gl_FragCoord.xy), 0).bgra;\n"
+        "}\n";
+    unsigned v = shader(GL_VERTEX_SHADER, vertex), f = shader(GL_FRAGMENT_SHADER, fragment), program = 0;
+    if (v && f) {
+        program = hw.create_program();
+        hw.attach_shader(program, v);
+        hw.attach_shader(program, f);
+        hw.link_program(program);
+        int linked = 0;
+        hw.get_program(program, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            fprintf(stderr, "mgx11: the swap program didn't link\n");
+            hw.delete_program(program);
+            program = 0;
+        }
+    }
+    if (v) hw.delete_shader(v);
+    if (f) hw.delete_shader(f);
+    return program;
+}
+
+/* The texture each frame is copied into out of the pbuffer, and what draws it into a buffer. */
+static int make_frame(struct window_surface *s)
+{
+    hw.gen_textures(1, &s->frame_texture);
+    hw.bind_texture(GL_TEXTURE_2D, s->frame_texture);
+    hw.tex_storage(GL_TEXTURE_2D, 1, GL_RGBA8, s->width, s->height);
+    hw.tex_parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    hw.tex_parameter(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    hw.gen_framebuffers(1, &s->frame_framebuffer);
+    hw.bind_framebuffer(GL_DRAW_FRAMEBUFFER, s->frame_framebuffer);
+    hw.framebuffer_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->frame_texture, 0);
+    unsigned status = hw.check_framebuffer(GL_DRAW_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "mgx11: the frame's framebuffer 0x%x\n", status);
+        return 0;
+    }
+    s->program = swap_program();
+    if (!s->program) return 0;
+    hw.gen_vertex_arrays(1, &s->vertex_array);
+    return 1;
 }
 
 static int make_buffers(struct window_surface *s)
@@ -422,7 +564,7 @@ static int make_buffers(struct window_surface *s)
          * the buffer (AFBC) and the copy showed its tiles as noise on a Mali-G52, and Google's on PowerVR refuses
          * the lock (as with the app's own Vulkan swapchain, runtime/hybris/patches/0006). CPU access makes them
          * plain pixels. */
-        AHardwareBuffer_Desc desc = {(uint32_t)s->width, (uint32_t)s->height, 1, AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM,
+        AHardwareBuffer_Desc desc = {(uint32_t)s->width, (uint32_t)s->height, 1, AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
                                          AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
                                      0, 0, 0};
@@ -459,6 +601,7 @@ static int make_buffers(struct window_surface *s)
             made = 0;
         }
     }
+    if (made) made = make_frame(s);
     hw.bind_texture(GL_TEXTURE_2D, texture);
     hw.bind_framebuffer(GL_DRAW_FRAMEBUFFER, draw);
     s->waiting = -1;
@@ -472,7 +615,7 @@ static int make_buffers(struct window_surface *s)
         s->drain = s->copies_in_row = s->stalled = 0;
     }
     if (!made) release_buffers(s);
-    else fprintf(stderr, "mgx11: %dx%d through three hardware buffers over DRI3 (stride %u)%s\n", s->width, s->height,
+    else fprintf(stderr, "mgx11: %dx%d through three hardware buffers over DRI3 as BGRX (stride %u)%s\n", s->width, s->height,
                  s->stride, s->async ? ", presents copied" : "");
     return made;
 }
@@ -557,7 +700,6 @@ static int free_buffer(struct window_surface *s)
  * in the top right corner, from scissored clears into the hardware buffer (its first row is the screen's top). */
 #define GL_SCISSOR_BOX 0x0C10
 #define GL_COLOR_CLEAR_VALUE 0x0C22
-#define GL_COLOR_WRITEMASK 0x0C23
 static void box(int x, int y, int w, int h)
 {
     hw.scissor(x, y, w, h);
@@ -580,7 +722,7 @@ static void draw_fps(struct window_surface *s)
     hw.enable(GL_SCISSOR_TEST);
     hw.clear_color(0, 0, 0, 1);
     box(x - u, y - u, count * 4 * u + u, 7 * u);
-    hw.clear_color(1, 0.85f, 0.2f, 1);
+    hw.clear_color(0.2f, 0.85f, 1, 1);   /* yellow, in the buffer's BGRX */
     for (int d = 0; d < count; d++, x += 4 * u) {
         unsigned bits = segments[digits[d] - '0'];
         if (bits & 1) box(x, y, 3 * u, u);
@@ -596,7 +738,43 @@ static void draw_fps(struct window_surface *s)
     hw.color_mask(mask[0], mask[1], mask[2], mask[3]);
 }
 
-/* The pbuffer, flipped (GL's rows go up, the buffer's down), into the next hardware buffer, which the X server shows. */
+/* The frame into the bound buffer with red and blue swapped (swap_program), putting back the GL state it changes:
+ * the game's own, which MobileGlues keeps track of. */
+static void draw_swapped(struct window_surface *s)
+{
+    static const unsigned off[] = {GL_BLEND, GL_CULL_FACE, GL_RASTERIZER_DISCARD};
+    unsigned char was[3], mask[4];
+    int program = 0, vertex_array = 0, active = GL_TEXTURE0, texture = 0, sampler = 0, viewport[4];
+    hw.get_integer(GL_CURRENT_PROGRAM, &program);
+    hw.get_integer(GL_VERTEX_ARRAY_BINDING, &vertex_array);
+    hw.get_integer(GL_ACTIVE_TEXTURE, &active);
+    hw.active_texture(GL_TEXTURE0);
+    hw.get_integer(GL_TEXTURE_BINDING_2D, &texture);
+    hw.get_integer(GL_SAMPLER_BINDING, &sampler);
+    hw.get_integer(GL_VIEWPORT, viewport);
+    hw.get_boolean(GL_COLOR_WRITEMASK, mask);
+    for (int k = 0; k < 3; k++)
+        if ((was[k] = hw.is_enabled(off[k]))) hw.disable(off[k]);
+    hw.use_program(s->program);
+    hw.bind_vertex_array(s->vertex_array);
+    hw.bind_texture(GL_TEXTURE_2D, s->frame_texture);
+    hw.bind_sampler(0, 0);
+    hw.viewport(0, 0, s->width, s->height);
+    hw.color_mask(1, 1, 1, 1);
+    hw.draw_arrays(GL_TRIANGLES, 0, 3);
+    for (int k = 0; k < 3; k++)
+        if (was[k]) hw.enable(off[k]);
+    hw.color_mask(mask[0], mask[1], mask[2], mask[3]);
+    hw.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    hw.bind_sampler(0, sampler);
+    hw.bind_texture(GL_TEXTURE_2D, texture);
+    hw.active_texture(active);
+    hw.bind_vertex_array(vertex_array);
+    hw.use_program(program);
+}
+
+/* The pbuffer, flipped (GL's rows go up, the buffer's down), into the frame's texture, and from it into the next
+ * hardware buffer with red and blue swapped, which the X server shows. */
 static int present_dri3(struct window_surface *s)
 {
     if (!s->dri3) s->dri3 = load_hw() && make_buffers(s) ? 1 : -1;
@@ -608,9 +786,11 @@ static int present_dri3(struct window_surface *s)
     hw.get_integer(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
     unsigned char scissor = hw.is_enabled(GL_SCISSOR_TEST);
     hw.bind_framebuffer(GL_READ_FRAMEBUFFER, 0);
-    hw.bind_framebuffer(GL_DRAW_FRAMEBUFFER, s->framebuffers[i]);
+    hw.bind_framebuffer(GL_DRAW_FRAMEBUFFER, s->frame_framebuffer);
     if (scissor) hw.disable(GL_SCISSOR_TEST);
     hw.blit(0, 0, s->width, s->height, 0, s->height, s->width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    hw.bind_framebuffer(GL_DRAW_FRAMEBUFFER, s->framebuffers[i]);
+    draw_swapped(s);
     if (start - s->second_start >= 1000) {
         s->fps = s->second_frames;
         s->second_frames = 0;
