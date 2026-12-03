@@ -51,6 +51,14 @@ app's runtime. Once merged, it's released and joins the catalog.
 A change to `tested`, `about` or the other shown fields only updates the catalog. A change to `kind`, `source`,
 `build` or the patches builds the driver again.
 
+## Betas
+
+A new version goes first to the players who turned on Beta drivers: copy `drivers/<id>.json` to
+`drivers/<id>.beta.json` and change its `source`, `version` or `build`. CI builds it and the catalog gives it as the
+driver's `beta`; app versions before 0.9.7-beta.2 ignore it. To give it to everyone, rename it over
+`drivers/<id>.json`: it was released under the driver's id, so nothing is built again and the phones that have it don't
+download it again. To drop it, delete it.
+
 ## Fixes
 
 `fixes/` holds settings some drivers need on some phones, like the Adreno 740's on Android 16. The app applies them
