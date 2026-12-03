@@ -39,8 +39,7 @@
     "ref": "02f1b6a44612f40ef40329476edf5e35b344e5ee"
   },
   "build": {
-    "patches": ["patches/mesa-tu-kgsl-force-8-channel-macrotile-on-a635.patch",
-                "patches/mesa-x11-android-hardware-buffers.patch"],
+    "patches": ["patches/mesa-x11-android-hardware-buffers.patch"],
     "options": [
       "-Dplatforms=x11", "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno", "-Dfreedreno-kmds=kgsl,msm",
       "-Dopengl=false", "-Dglx=disabled", "-Degl=disabled", "-Dgbm=disabled", "-Dgles1=disabled",
