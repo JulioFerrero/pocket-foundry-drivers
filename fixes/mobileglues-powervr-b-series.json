@@ -1,0 +1,7 @@
+{
+  "name": "Sprites without block noise on PowerVR B-Series",
+  "about": "MobileGlues keeps Factorio's BC textures as ASTC, encoded on the GPU; on a moto g54 5G's PowerVR BXM-8-256 they came out covered in cyan blocks. Unpacked instead, they look right and take more memory.",
+  "drivers": ["mobileglues"],
+  "gpus": ["*PowerVR B-Series*"],
+  "env": {"MG_BC_DECODE": "1"}
+}
