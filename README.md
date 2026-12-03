@@ -11,16 +11,16 @@ against what the app ships. Nobody uploads a file.
 
 The app also has the phone's own driver, which isn't here. Each driver's JSON in `drivers/` has the rest.
 
-| Driver | What it is | For | Made by | Tested on |
-|---|---|---|---|---|
-| Zink + Turnip | Vulkan, through Zink | Adreno 6xx and newer | Mesa, MIT | 15 phones, Adreno 618 to 840: 60 FPS on the vivo X200 Ultra, Galaxy S23 and S25 Ultra, AYN Thor, POCO F5 Pro |
-| Freedreno | OpenGL | Adreno 6xx and newer | Mesa, MIT | Nothing Phone (1), POCO X5 Pro 5G (Adreno 642L) |
-| PanVK-kbase 26.3.1 | Vulkan, through Zink | Mali-G615; other Bifrost and Valhall Malis can try it | zenithblue, MIT | realme 16 Pro, 60 FPS; Xiaomi 14T, 56-59 FPS |
-| PanVK-kbase 0.1.0 RC3 | Vulkan, through Zink | Mali-G77, G78; other Valhall Malis can try it | zenithblue, MIT | Xiaomi 11T, 60 FPS; Galaxy S20, 37-45 FPS; Pixel 6; Poco M6 Pro 4G (G57); Galaxy Tab S10 Ultra (G720) |
-| PanVK 1.2.9 | Vulkan, through Zink | Mali-G76, built for the Huawei P40; other Bifrost Malis can try it | soulexit, MIT | Huawei P30, 60 FPS; Huawei P40; Galaxy S10, 17-37 FPS; Redmi Note 9 and Redmi 12 (G52) |
-| RADV for Xclipse 1.9.0 RC1 | Vulkan, through Zink | Samsung Xclipse 530 to 960 | JimVulkan, MIT | Galaxy S25 FE, 60 FPS; Galaxy A56, 54-59 FPS |
-| CPU | OpenGL on the processor (llvmpipe) | Any GPU, when no other driver starts | Mesa, MIT | |
-| Phone's OpenGL ES (MobileGlues 2.3.0) | The phone's own OpenGL ES, through MobileGlues | Any GPU: first on the Mali-G52, G57, G610 and G710 and on GPUs without Vulkan 1.1, and the one every phone falls back on before the CPU | MobileGL-Dev, LGPL-2.1 | vivo X200 Ultra (Adreno 830), 59 FPS; OnePlus Nord 3 5G (Mali-G710), 60 FPS; Tecno Camon 50 Ultra and Pova 7 Ultra 5G (Mali-G615), 60 FPS; Galaxy A34 5G (Mali-G68), 22-60 FPS; Galaxy XCover7 (Mali-G57), 55-60 FPS; Redmi 12C and Redmi 12 (Mali-G52), 45-60 FPS |
+| Driver | What it is | For | Made by |
+|---|---|---|---|
+| Zink + Turnip | Vulkan, through Zink | Adreno 6xx and newer | Mesa, MIT |
+| Freedreno | OpenGL | Adreno 6xx and newer | Mesa, MIT |
+| PanVK-kbase 26.3.1 | Vulkan, through Zink | Mali-G615; other Bifrost and Valhall Malis can try it | zenithblue, MIT |
+| PanVK-kbase 0.1.0 RC3 | Vulkan, through Zink | Mali-G77, G78; other Valhall Malis can try it | zenithblue, MIT |
+| PanVK 1.2.9 | Vulkan, through Zink | Mali-G76, built for the Huawei P40; other Bifrost Malis can try it | soulexit, MIT |
+| RADV for Xclipse 1.9.0 RC1 | Vulkan, through Zink | Samsung Xclipse 530 to 960 | JimVulkan, MIT |
+| CPU | OpenGL on the processor (llvmpipe) | Any GPU, when no other driver starts | Mesa, MIT |
+| Phone's OpenGL ES (MobileGlues 2.3.0) | The phone's own OpenGL ES, through MobileGlues | Any GPU: first on the Mali-G52, G57, G610 and G710 and on GPUs without Vulkan 1.1, and the one every phone falls back on before the CPU | MobileGL-Dev, LGPL-2.1 |
 
 A testing driver is listed in the app only after a long press on the driver screen's title.
 
