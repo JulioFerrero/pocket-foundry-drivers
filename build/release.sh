@@ -1,7 +1,8 @@
 #!/bin/bash
 # GitHub's side of the drivers: a release per build, titled so a person can tell them apart, and only the builds the
 # catalog points to.
-#   build/release.sh create <id> <out dir>    a new build's release, with <id>.tar.xz and <id>.build.json from <out dir>
+#   build/release.sh create <spec> <out dir>  a new build's release, with <spec>.tar.xz and <spec>.build.json from
+#                                             <out dir>; "turnip.beta" is released as turnip, as it will be once promoted
 #   build/release.sh retitle <catalog.json>   the current builds' titles and notes, from what the catalog says of them
 #   build/release.sh prune <catalog.json>     the releases no catalog entry points to, with their tags
 set -euo pipefail
@@ -27,23 +28,29 @@ notes() {
     echo "**Built:** $built, by this repository's CI from \`$json\`"
     echo "**SHA-256:** \`$sha256\`"
     echo
-    echo "Pocket Foundry downloads it by itself on a phone whose GPU it fits. The Catalog release lists every driver."
+    echo "Pocket Foundry downloads it by itself on a phone whose GPU it fits, a beta only with Beta drivers on. The" \
+         "Catalog release lists every driver."
 }
 
 # A catalog entry's release: the tag its file is in.
 TAG='.file.url | split("/download/")[1] | split("/")[0]'
+# Each driver and its beta, with the spec it was built from: {spec: "turnip.beta", ...the entry}.
+ENTRIES='.drivers[] | .id as $id | (. + {spec: $id}), (.beta // empty | . + {spec: ($id + ".beta")})'
 
 case $1 in
 create)
-    id=$2 build="$3/$2.build.json"
-    tag="$id-$(build/recipe.sh "drivers/$id.json")"
+    spec=$2 id=${2%.beta} build="$3/$2.build.json"
+    tag="$id-$(build/recipe.sh "drivers/$spec.json")"
     IFS=$'\t' read -r version mesa built sha256 < <(jq -r '[.version, .mesa, .built, .sha256] | @tsv' "$build")
-    gh release create "$tag" "$3/$id.tar.xz" "$build" --latest=false --title "$(title "$id" "$version")" \
-        --notes "$(notes "$id" "$version" "$mesa" "$built" "$sha256")"
+    files=$(mktemp -d)
+    cp "$3/$spec.tar.xz" "$files/$id.tar.xz"
+    cp "$build" "$files/$id.build.json"
+    gh release create "$tag" "$files/$id.tar.xz" "$files/$id.build.json" --latest=false \
+        --title "$(title "$spec" "$version")" --notes "$(notes "$spec" "$version" "$mesa" "$built" "$sha256")"
     ;;
 retitle)
-    jq -c '.drivers[]' "$2" | while read -r entry; do
-        id=$(jq -r .id <<< "$entry")
+    jq -c "$ENTRIES" "$2" | while read -r entry; do
+        id=$(jq -r .spec <<< "$entry")
         tag=$(jq -r "$TAG" <<< "$entry")
         IFS=$'\t' read -r version mesa built sha256 < <(
             jq -r '[.version, .mesa, .updated, .file.sha256] | @tsv' <<< "$entry")
@@ -53,7 +60,7 @@ retitle)
     done
     ;;
 prune)
-    keep=$(jq -r ".drivers[] | $TAG" "$2")
+    keep=$(jq -r "$ENTRIES | $TAG" "$2")
     gh release list --limit 200 --json tagName --jq '.[].tagName' | while read -r tag; do
         [ "$tag" = catalog ] || grep -qxF "$tag" <<< "$keep" && continue
         gh release delete "$tag" --cleanup-tag --yes
@@ -61,6 +68,6 @@ prune)
     done
     ;;
 *)
-    echo "usage: $0 create <id> <out dir> | retitle <catalog.json> | prune <catalog.json>" >&2
+    echo "usage: $0 create <spec> <out dir> | retitle <catalog.json> | prune <catalog.json>" >&2
     exit 1 ;;
 esac
