@@ -1,0 +1,21 @@
+MobileGlues reads its EGL and GLES from MG_EGL_LIBRARY and MG_GLES_LIBRARY: libhybris's, which have the same
+names as the Linux runtime's own (Mesa's glvnd), and aren't on the game's library path.
+
+diff --git a/MobileGlues-cpp/gles/loader.cpp b/MobileGlues-cpp/gles/loader.cpp
+--- a/MobileGlues-cpp/gles/loader.cpp
++++ b/MobileGlues-cpp/gles/loader.cpp
+@@ -137,10 +137,12 @@
+     // of the two it got. Probing the loaded image for an ANGLE symbol would not
+     // answer it either: a device whose system driver *is* ANGLE would say yes.
+     // Only the loader knows, so it reports.
++    // Pocket Foundry: libhybris's EGL and GLES, which have the same names as the Linux runtime's own, by path.
++    if (!want_angle) { gles_override = getenv("MG_GLES_LIBRARY"); egl_override = getenv("MG_EGL_LIBRARY"); }
+     bool gles_from_angle = false;
+     bool egl_from_angle = false;
+-    gles = open_lib(gles3_lib, gles_override, &gles_from_angle);
+-    egl = open_lib(egl_lib, egl_override, &egl_from_angle);
++    gles = open_lib(gles3_lib, gles_override, want_angle ? &gles_from_angle : nullptr);
++    egl = open_lib(egl_lib, egl_override, want_angle ? &egl_from_angle : nullptr);
+     if (gles_from_angle != egl_from_angle) {
+         // Half of ANGLE and half of the system driver. Each open_lib() falls
+         // back on its own, so this was possible, and it is the worst outcome:
