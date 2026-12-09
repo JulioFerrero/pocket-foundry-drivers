@@ -118,6 +118,10 @@ struct window_surface {
     double blit_ms, present_ms;
     double second_start;
     unsigned second_frames, fps;
+    unsigned queries[8], queried;
+    int query_running;
+    double gpu_ms;
+    unsigned gpu_frames;
     struct window_surface *next;
 };
 static struct window_surface *surfaces;
@@ -388,6 +392,13 @@ static struct {
     void (*viewport)(int, int, int, int);
     void (*draw_arrays)(unsigned, int, int);
     xcb_connection_t *xcb;
+    /* Past xcb, as load_hw requires every function before it and a GPU without GL_EXT_disjoint_timer_query has none of
+     * these */
+    void (*gen_queries)(int, unsigned *);
+    void (*query_counter)(unsigned, unsigned);
+    void (*query_uiv)(unsigned, unsigned, unsigned *);
+    void (*query_ui64v)(unsigned, unsigned, uint64_t *);
+    unsigned (*get_error)(void);
 } hw;
 
 static int load_hw(void)
@@ -457,6 +468,11 @@ static int load_hw(void)
     GLES(active_texture, "glActiveTexture");
     GLES(viewport, "glViewport");
     GLES(draw_arrays, "glDrawArrays");
+    GLES(gen_queries, "glGenQueries");
+    GLES(query_counter, "glQueryCounterEXT");
+    GLES(query_uiv, "glGetQueryObjectuiv");
+    GLES(query_ui64v, "glGetQueryObjectui64vEXT");
+    GLES(get_error, "glGetError");
     void **all = (void **)&hw.allocate;
     for (void **f = all; f < (void **)&hw.xcb; f++)
         if (!*f) { fprintf(stderr, "mgx11: a hardware buffer function is missing (%d)\n", (int)(f - all)); return 0; }
@@ -794,12 +810,64 @@ static void draw_swapped(struct window_surface *s)
     hw.use_program(program);
 }
 
+#define GL_TIMESTAMP_EXT 0x8E28
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#define GL_GPU_DISJOINT_EXT 0x8FBB
+
+/* Two timestamps a frame, as Adreno 830's GL_TIME_ELAPSED gives about -553474 s a frame once a map is drawn. */
+static int timing(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MGX11_GPU_TIME") && !strcmp(getenv("MGX11_GPU_TIME"), "1") && hw.gen_queries &&
+             hw.query_counter && hw.query_uiv && hw.query_ui64v && hw.get_error;
+    return on;
+}
+
+static void time_frame_end(struct window_surface *s)
+{
+    if (!timing() || !s->query_running) return;
+    hw.query_counter(s->queries[(s->queried % 4) * 2 + 1], GL_TIMESTAMP_EXT);
+    s->query_running = 0;
+    s->queried++;
+    int disjoint = 0;
+    hw.get_integer(GL_GPU_DISJOINT_EXT, &disjoint);
+    if (disjoint) s->queried = 0;
+}
+
+/* Read four frames later, so nothing waits for the GPU. */
+static void time_frame_begin(struct window_surface *s)
+{
+    if (!timing() || !s->dri3 || s->dri3 < 0) return;
+    if (!s->queries[0]) hw.gen_queries(8, s->queries);
+    unsigned slot = s->queried % 4, ready = 0;
+    if (s->queried >= 4) {
+        hw.query_uiv(s->queries[slot * 2 + 1], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) {
+            uint64_t begin = 0, end = 0;
+            hw.query_ui64v(s->queries[slot * 2], GL_QUERY_RESULT, &begin);
+            hw.query_ui64v(s->queries[slot * 2 + 1], GL_QUERY_RESULT, &end);
+            int64_t ns = (int64_t)(end - begin);
+            if (ns >= 0 && ns < 1000000000) {
+                s->gpu_ms += ns / 1e6;
+                s->gpu_frames++;
+            }
+        }
+    }
+    hw.get_error();
+    hw.query_counter(s->queries[slot * 2], GL_TIMESTAMP_EXT);
+    if (hw.get_error()) return;
+    s->query_running = 1;
+}
+
 /* The pbuffer, flipped (GL's rows go up, the buffer's down), into the frame's texture, and from it into the next
  * hardware buffer with red and blue swapped, which the X server shows. */
 static int present_dri3(struct window_surface *s)
 {
     if (!s->dri3) s->dri3 = load_hw() && make_buffers(s) ? 1 : -1;
     if (s->dri3 < 0) return 0;
+    time_frame_end(s);
     int i = free_buffer(s);
     double start = now_ms();
     int read = 0, draw = 0;
@@ -866,10 +934,14 @@ static int present_dri3(struct window_surface *s)
     s->blit_ms += blitted - start;
     s->present_ms += now_ms() - blitted;
     if (++s->frames % 300 == 0) {
+        char gpu[64] = "";
+        if (s->gpu_frames) snprintf(gpu, sizeof gpu, "; GPU %.2f ms a frame (%u timed)", s->gpu_ms / s->gpu_frames,
+                                    s->gpu_frames);
         fprintf(stderr, "mgx11: %dx%d, last 300 frames: wait for a buffer %.2f ms, GPU copy %.1f ms, wait and present "
-                "%.2f ms a frame; %u flipped, %u copied, %u skipped\n", s->width, s->height, s->wait_ms / 300,
-                s->blit_ms / 300, s->present_ms / 300, s->flipped, s->copied, s->skipped);
-        s->wait_ms = s->blit_ms = s->present_ms = 0;
+                "%.2f ms a frame; %u flipped, %u copied, %u skipped%s\n", s->width, s->height, s->wait_ms / 300,
+                s->blit_ms / 300, s->present_ms / 300, s->flipped, s->copied, s->skipped, gpu);
+        s->wait_ms = s->blit_ms = s->present_ms = s->gpu_ms = 0;
+        s->gpu_frames = 0;
         s->flipped = s->copied = s->skipped = 0;
     }
     return 1;
@@ -955,6 +1027,7 @@ EXPORT EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface)
     present(s);
     EGLBoolean result = real_eglSwapBuffers(display, s->pbuffer);
     follow_size(s);
+    time_frame_begin(s);
     return result;
 }
 
