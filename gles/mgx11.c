@@ -5,7 +5,10 @@
  * (Termux:X11) took once over DRI3, as libhybris's Vulkan swapchain does in the app (runtime/hybris/patches/0001),
  * and shows as they are (flips them in): RGBX buffers holding X11's BGRX bytes, as its own screen's. Without them,
  * the CPU copies it with XPutImage. Everything else goes to
- * MobileGlues' EGL (MG_LIBRARY). */
+ * MobileGlues' EGL (MG_LIBRARY).
+ * MGX11_ES_CONTEXT=1 is for a library under us that draws OpenGL only on OpenGL ES contexts and wraps only some of
+ * EGL (LTW): the desktop OpenGL context SDL asks for is made an OpenGL ES 3 one, and the EGL calls the library
+ * doesn't have go to libhybris's (MG_EGL_LIBRARY). */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <X11/Xlib.h>
@@ -30,6 +33,13 @@ static void *mg;
 static Display *x;   /* our own connection: SDL's may be in use on another thread */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+static int es_context(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("MGX11_ES_CONTEXT") && !strcmp(getenv("MGX11_ES_CONTEXT"), "1");
+    return on;
+}
+
 static void *real(const char *name)
 {
     if (!mg) {
@@ -37,9 +47,15 @@ static void *real(const char *name)
         mg = dlopen(path ? path : "libmobileglues.so", RTLD_NOW | RTLD_LOCAL);
         if (!mg) { fprintf(stderr, "mgx11: %s\n", dlerror()); abort(); }
         x = XOpenDisplay(NULL);
-        fprintf(stderr, "mgx11: MobileGlues loaded, X display %s\n", x ? "open" : "NOT OPEN");
+        fprintf(stderr, "mgx11: %s loaded, X display %s\n", es_context() ? path : "MobileGlues", x ? "open" : "NOT OPEN");
     }
     void *f = dlsym(mg, name);
+    if (!f && es_context() && !strncmp(name, "egl", 3)) {
+        static void *egl;
+        const char *path = getenv("MG_EGL_LIBRARY");
+        if (!egl && path) egl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        f = egl ? dlsym(egl, name) : NULL;
+    }
     if (!f) {
         void *(*get)(const char *) = (void *(*)(const char *))dlsym(mg, "eglGetProcAddress");
         f = get ? get(name) : NULL;
@@ -172,6 +188,8 @@ EXPORT EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint *attributes, 
         if (a[0] == EGL_SURFACE_TYPE) continue;
         copy[n++] = a[0];
         copy[n++] = a[1];
+        if (es_context() && (a[0] == EGL_RENDERABLE_TYPE || a[0] == EGL_CONFORMANT) && (a[1] & EGL_OPENGL_BIT))
+            copy[n - 1] = (a[1] & ~EGL_OPENGL_BIT) | EGL_OPENGL_ES3_BIT;
     }
     copy[n++] = EGL_SURFACE_TYPE;
     copy[n++] = EGL_PBUFFER_BIT;
@@ -186,6 +204,9 @@ EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLin
     if (attribute == EGL_NATIVE_VISUAL_ID) { *value = 0; return EGL_TRUE; }
     EGLBoolean result = real_eglGetConfigAttrib(display, config, attribute, value);
     if (result && attribute == EGL_SURFACE_TYPE) *value |= EGL_WINDOW_BIT;
+    if (result && es_context() && (attribute == EGL_RENDERABLE_TYPE || attribute == EGL_CONFORMANT) &&
+        (*value & EGL_OPENGL_ES3_BIT))
+        *value |= EGL_OPENGL_BIT;
     return result;
 }
 
@@ -941,14 +962,11 @@ EXPORT EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface)
     EXPORT ret name params { REAL(ret, name, params) return real_##name args; }
 PASS(EGLBoolean, eglInitialize, (EGLDisplay d, EGLint *a, EGLint *b), (d, a, b))
 PASS(EGLBoolean, eglTerminate, (EGLDisplay d), (d))
-PASS(EGLContext, eglCreateContext, (EGLDisplay d, EGLConfig c, EGLContext s, const EGLint *a), (d, c, s, a))
 PASS(EGLBoolean, eglDestroyContext, (EGLDisplay d, EGLContext c), (d, c))
 PASS(EGLSurface, eglCreatePbufferSurface, (EGLDisplay d, EGLConfig c, const EGLint *a), (d, c, a))
 PASS(EGLBoolean, eglSwapInterval, (EGLDisplay d, EGLint i), (d, i))
 PASS(EGLBoolean, eglWaitNative, (EGLint e), (e))
 PASS(EGLBoolean, eglWaitGL, (void), ())
-PASS(EGLBoolean, eglBindAPI, (EGLenum a), (a))
-PASS(EGLenum, eglQueryAPI, (void), ())
 PASS(EGLint, eglGetError, (void), ())
 PASS(EGLBoolean, eglGetConfigs, (EGLDisplay d, EGLConfig *c, EGLint s, EGLint *n), (d, c, s, n))
 PASS(EGLContext, eglGetCurrentContext, (void), ())
@@ -956,9 +974,63 @@ PASS(EGLDisplay, eglGetCurrentDisplay, (void), ())
 PASS(EGLBoolean, eglReleaseThread, (void), ())
 PASS(EGLBoolean, eglQueryContext, (EGLDisplay d, EGLContext c, EGLint a, EGLint *v), (d, c, a, v))
 
+/* The API is the thread's, as EGL's own is. */
+static __thread int desktop;
+
+EXPORT EGLBoolean eglBindAPI(EGLenum api)
+{
+    REAL(EGLBoolean, eglBindAPI, (EGLenum))
+    if (!es_context()) return real_eglBindAPI(api);
+    EGLBoolean result = real_eglBindAPI(api == EGL_OPENGL_API ? EGL_OPENGL_ES_API : api);
+    if (result) desktop = api == EGL_OPENGL_API;
+    return result;
+}
+
+EXPORT EGLenum eglQueryAPI(void)
+{
+    REAL(EGLenum, eglQueryAPI, (void))
+    EGLenum api = real_eglQueryAPI();
+    return es_context() && desktop && api == EGL_OPENGL_ES_API ? EGL_OPENGL_API : api;
+}
+
+#ifndef EGL_CONTEXT_FLAGS_KHR
+#define EGL_CONTEXT_FLAGS_KHR 0x30FC
+#endif
+
+EXPORT EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share, const EGLint *attributes)
+{
+    REAL(EGLContext, eglCreateContext, (EGLDisplay, EGLConfig, EGLContext, const EGLint *))
+    if (!es_context() || !desktop) return real_eglCreateContext(display, config, share, attributes);
+    /* OpenGL ES has no profiles and no forward compatible contexts, and its versions aren't desktop OpenGL's: the
+     * newest the driver makes is the one the library under us draws best on. */
+    EGLint copy[64];
+    int n = 0;
+    for (const EGLint *a = attributes; a && *a != EGL_NONE && n < 58; a += 2) {
+        if (a[0] == EGL_CONTEXT_MAJOR_VERSION || a[0] == EGL_CONTEXT_MINOR_VERSION ||
+            a[0] == EGL_CONTEXT_OPENGL_PROFILE_MASK || a[0] == EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE ||
+            a[0] == EGL_CONTEXT_FLAGS_KHR)
+            continue;
+        copy[n++] = a[0];
+        copy[n++] = a[1];
+    }
+    for (int minor = 2; minor >= 0; minor--) {
+        const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE};
+        memcpy(copy + n, version, sizeof version);
+        EGLContext context = real_eglCreateContext(display, config, share, copy);
+        if (context != EGL_NO_CONTEXT) {
+            fprintf(stderr, "mgx11: the game's OpenGL context is OpenGL ES 3.%d\n", minor);
+            return context;
+        }
+    }
+    fprintf(stderr, "mgx11: no OpenGL ES 3 context for the game's OpenGL\n");
+    return EGL_NO_CONTEXT;
+}
+
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name)
 {
     static const struct { const char *name; void *fn; } here[] = {
+        {"eglBindAPI", (void *)eglBindAPI}, {"eglQueryAPI", (void *)eglQueryAPI},
+        {"eglCreateContext", (void *)eglCreateContext},
         {"eglGetDisplay", (void *)eglGetDisplay}, {"eglQueryString", (void *)eglQueryString},
         {"eglChooseConfig", (void *)eglChooseConfig}, {"eglGetConfigAttrib", (void *)eglGetConfigAttrib},
         {"eglCreateWindowSurface", (void *)eglCreateWindowSurface},

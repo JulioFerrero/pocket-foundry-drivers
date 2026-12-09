@@ -1,0 +1,131 @@
+LTW: the first map that doesn't wait, after a buffer gets new storage, discards the buffer.
+
+Factorio gives its vertex buffers new storage with glBufferData(NULL) at the start of each frame, then appends to them
+with maps that don't wait for the GPU (GL_MAP_UNSYNCHRONIZED_BIT). On an Adreno 830, with the GPU still drawing the
+frame before, those writes landed in the storage it was reading: sprites from elsewhere in the atlases, the GUI and
+minimap flickering, and the ground black once zoomed out. The first such map after new storage discards the whole
+buffer instead (GL_MAP_INVALIDATE_BUFFER_BIT), which the driver answers with fresh memory; nothing in it was valid.
+MobileGlues has the same fix (mobileglues-discard-new-storage.patch).
+
+diff --git a/ltw/src/main/tinywrapper/es3_overrides.h b/ltw/src/main/tinywrapper/es3_overrides.h
+index af3854c..4090eb6 100644
+--- a/ltw/src/main/tinywrapper/es3_overrides.h
++++ b/ltw/src/main/tinywrapper/es3_overrides.h
+@@ -42,6 +42,11 @@ void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint
+ void glGetCompressedTexImage(GLenum target, GLint level, void *img);
+ void glGetCompressedTexImageARB(GLenum target, GLint level, void *img);
+ 
++void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
++void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
++void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
++                         GLsizeiptr size);
++
+ GLESOVERRIDE(glClearDepth)
+ GLESOVERRIDE(glMapBuffer)
+ GLESOVERRIDE(glGetTexLevelParameteriv)
+@@ -158,3 +163,6 @@ GLESOVERRIDE(glCompressedTexImage2D)
+ GLESOVERRIDE(glCompressedTexSubImage2D)
+ GLESOVERRIDE(glGetCompressedTexImage)
+ GLESOVERRIDE(glGetCompressedTexImageARB)
++GLESOVERRIDE(glBufferData)
++GLESOVERRIDE(glBufferSubData)
++GLESOVERRIDE(glCopyBufferSubData)
+diff --git a/ltw/src/main/tinywrapper/main.c b/ltw/src/main/tinywrapper/main.c
+index 6fa233e..c7ee24d 100644
+--- a/ltw/src/main/tinywrapper/main.c
++++ b/ltw/src/main/tinywrapper/main.c
+@@ -19,6 +19,7 @@
+ #include "unpack.h"
+ #include "libraryinternal.h"
+ #include "bc_copies.h"
++#include <pthread.h>
+ #include "env.h"
+ 
+ #if defined(GIT_HASH) && defined(GIT_BRANCH)
+@@ -47,8 +48,67 @@ void glClearDepth(GLdouble depth) {
+     es3_functions.glClearDepthf((GLfloat) depth);
+ }
+ 
++// Buffers given new storage by glBufferData(NULL) and not written since: see glMapBufferRange.
++static unsigned char *orphaned;
++static size_t orphaned_room;
++static pthread_mutex_t orphaned_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static GLuint bound_buffer(GLenum target) {
++    int index = get_buffer_index(target);
++    if(index != -1) return current_context->bound_buffers[index];
++    GLint name = 0;
++    if(target == GL_ELEMENT_ARRAY_BUFFER) es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &name);
++    return (GLuint)name;
++}
++
++static void set_orphaned(GLuint buffer, bool value) {
++    if(!buffer) return;
++    pthread_mutex_lock(&orphaned_lock);
++    if(value && buffer >= orphaned_room) {
++        size_t room = orphaned_room ? orphaned_room : 256;
++        while(room <= buffer) room *= 2;
++        unsigned char *grown = realloc(orphaned, room);
++        if(grown) {
++            memset(grown + orphaned_room, 0, room - orphaned_room);
++            orphaned = grown;
++            orphaned_room = room;
++        }
++    }
++    if(buffer < orphaned_room) orphaned[buffer] = value;
++    pthread_mutex_unlock(&orphaned_lock);
++}
++
++// Whether the buffer was orphaned and not written since; it no longer counts as orphaned after this.
++static bool take_orphaned(GLuint buffer) {
++    pthread_mutex_lock(&orphaned_lock);
++    bool was = buffer < orphaned_room && orphaned[buffer];
++    if(was) orphaned[buffer] = 0;
++    pthread_mutex_unlock(&orphaned_lock);
++    return was;
++}
++
++void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
++    if(!current_context) return;
++    es3_functions.glBufferData(target, size, data, usage);
++    set_orphaned(bound_buffer(target), data == NULL);
++}
++
++void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
++    if(!current_context) return;
++    es3_functions.glBufferSubData(target, offset, size, data);
++    set_orphaned(bound_buffer(target), false);
++}
++
++void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
++                         GLsizeiptr size) {
++    if(!current_context) return;
++    es3_functions.glCopyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
++    set_orphaned(bound_buffer(writeTarget), false);
++}
++
+ void *glMapBuffer(GLenum target, GLenum access) {
+     if(!current_context) return NULL;
++    take_orphaned(bound_buffer(target));
+ 
+     GLenum access_range;
+     GLint length;
+@@ -399,6 +459,18 @@ void *glMapBufferRange( 	GLenum target,
+                            GLintptr offset,
+                            GLsizeiptr length,
+                            GLbitfield access) {
++    if(!current_context) return NULL;
++    // Factorio gives its vertex buffers new storage with glBufferData(NULL) at the start of each frame, then appends
++    // to them with maps that don't wait for the GPU. On an Adreno 830, with the GPU still drawing the frame before,
++    // those writes landed in the storage it was reading: sprites from elsewhere in the atlases, a flickering GUI and
++    // a black ground when zoomed out. The first map after new storage discards the whole buffer instead, which the
++    // driver answers with fresh memory; nothing in the buffer was valid anyway.
++    if(take_orphaned(bound_buffer(target)) && (access & GL_MAP_UNSYNCHRONIZED_BIT) && !(access & GL_MAP_READ_BIT)) {
++        static bool said;
++        if(!said) fprintf(stderr, "LTW: a map that doesn't wait, after new storage, discards the buffer\n");
++        said = true;
++        access = (access & ~GL_MAP_UNSYNCHRONIZED_BIT) | GL_MAP_INVALIDATE_BUFFER_BIT;
++    }
+     if(never_flush_buffers) access &= ~GL_MAP_FLUSH_EXPLICIT_BIT;
+     return es3_functions.glMapBufferRange(target, offset, length, access);
+ }

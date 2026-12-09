@@ -1,0 +1,17 @@
+LTW: a shader given in several strings is joined from all of them, each after the one before.
+
+glShaderSource copied every string to the start of the buffer, so only the last one's text was left there (on the
+others' tails), with the length of them all.
+
+diff --git a/ltw/src/main/tinywrapper/shader_wrapper.c b/ltw/src/main/tinywrapper/shader_wrapper.c
+index ebdb1c6..aee17a9 100644
+--- a/ltw/src/main/tinywrapper/shader_wrapper.c
++++ b/ltw/src/main/tinywrapper/shader_wrapper.c
+@@ -188,6 +188,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
+     size_t offset = 0;
+     for(GLsizei i = 0; i < count; i++) {
+         memcpy(&target_string[offset], string[i], SRC_LEN(i));
++        offset += SRC_LEN(i);
+     }
+     target_string[target_length] = 0;
+ 

@@ -1,0 +1,25 @@
+LTW: variable indexes of inputs, temporaries and uniforms stay as they are; only outputs become if-trees.
+
+LTW's GLSL optimizer turned every variable array index into a tree of ifs. OpenGL ES 3 indexes inputs, temporaries
+and uniforms with variables itself, so only fragment outputs need it. Factorio's turret-ranges.frag reads data[i] of a
+511-entry uniform array, and grew from 1 KB to 418 KB; its 110 shaders came to 2.07 MB from 291 KB, and Adreno's
+compiler took 18 s over them at every start, with the loading screen standing still on "Loading mods". Now they come
+to 0.81 MB, still valid GLSL ES 3.20, and on a vivo X200 Ultra (Adreno 830) the game is ready 5.6 s after it starts,
+against 24.5 s.
+
+diff --git a/ltw/src/main/tinywrapper/glsl_optimizer/src/code/GlslConvert.cpp b/ltw/src/main/tinywrapper/glsl_optimizer/src/code/GlslConvert.cpp
+index d1e4d79..45db37c 100644
+--- a/ltw/src/main/tinywrapper/glsl_optimizer/src/code/GlslConvert.cpp
++++ b/ltw/src/main/tinywrapper/glsl_optimizer/src/code/GlslConvert.cpp
+@@ -335,7 +335,10 @@ void GlslConvert::apply_optimizations(
+       lower_discard(vIr);
+       lower_discard_flow(vIr);
+       lower_instructions(vIr, false, false);
+-      lower_variable_index_to_cond_assign(vShaderType, vIr, true, true, true, true);
++      // Only outputs: GLSL ES 3 indexes inputs, temporaries and uniforms with variables itself, and as if-trees
++      // Factorio's turret-ranges.frag (data[i] of 511) grew from 1 KB to 418 KB and its shaders took Adreno's compiler
++      // 18 s at every start.
++      lower_variable_index_to_cond_assign(vShaderType, vIr, false, true, false, false);
+    }
+ }
+ 

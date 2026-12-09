@@ -1,0 +1,38 @@
+LTW: a bool vector made from one bool, as bvec4(b), prints as that constructor, not as b alone.
+
+The GLSL printer turns a wider swizzle of a scalar into its vector constructor for float, int and uint only: Factorio's
+sprite_light.frag has bvec4((extra & 16u) != 0u), which came out as a bool assigned to a bvec4, and the driver
+refused the shader ("cannot convert from 'bool' to '4-component vector of bool"), so the game stopped at its first
+program. With bool too, all 110 of Factorio 2.1.25's shaders translate to GLSL ES 3.20 that glslangValidator accepts.
+
+diff --git a/ltw/src/main/tinywrapper/glsl_optimizer/src/code/ir_print_glsl_visitor.cpp b/ltw/src/main/tinywrapper/glsl_optimizer/src/code/ir_print_glsl_visitor.cpp
+index 94a826c..b4787c8 100644
+--- a/ltw/src/main/tinywrapper/glsl_optimizer/src/code/ir_print_glsl_visitor.cpp
++++ b/ltw/src/main/tinywrapper/glsl_optimizer/src/code/ir_print_glsl_visitor.cpp
+@@ -1673,9 +1673,13 @@ IR_TO_GLSL::visit(ir_swizzle* ir)
+ 	   ir->mask.w,
+ 	};
+ 
+-	if (ir->val->type == glsl_type::float_type ||
++	// bool too: bvec4(b) is a swizzle of b here, and printed as b alone it no longer compiles.
++	const bool scalar = ir->val->type == glsl_type::float_type ||
+ 		ir->val->type == glsl_type::int_type ||
+-		ir->val->type == glsl_type::uint_type)
++		ir->val->type == glsl_type::uint_type ||
++		ir->val->type == glsl_type::bool_type;
++
++	if (scalar)
+ 	{
+ 		if (ir->mask.num_components != 1)
+ 		{
+@@ -1686,9 +1690,7 @@ IR_TO_GLSL::visit(ir_swizzle* ir)
+ 
+ 	ir->val->accept(this);
+ 
+-	if (ir->val->type == glsl_type::float_type ||
+-		ir->val->type == glsl_type::int_type ||
+-		ir->val->type == glsl_type::uint_type)
++	if (scalar)
+ 	{
+ 		if (ir->mask.num_components != 1)
+ 		{

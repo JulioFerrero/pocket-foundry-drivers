@@ -1,0 +1,680 @@
+LTW: BC textures that can be read back, and Factorio's empty BC atlases made.
+
+Desktop OpenGL reads a compressed texture back (glGetCompressedTexImage, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
+glGetTexImage); OpenGL ES doesn't, and Factorio checks its GPU texture compressor that way at every start: LTW's
+glGetTexImage put the BC texture on a framebuffer, which failed (GL_INVALID_FRAMEBUFFER_OPERATION), and the game
+aborted ("VideoBitmapOpenGL.cpp:267: data.size() == size_t(size) + offset"). Every BC upload to a 2D texture is now
+copied, into a deleted file in TMPDIR, and the read-backs answered from the copy, decoded on the CPU for
+glGetTexImage (BC1-BC5). Factorio makes its empty BC atlases with glTexImage2D, which in OpenGL ES takes no compressed
+format: they're made with glCompressedTexImage2D. Only where OpenGL ES has the BC kind (Adreno): elsewhere the uploads
+still fail. On a vivo X200 Ultra (Adreno 830) Factorio 2.1.25 plays a save at 60 FPS.
+
+diff --git a/ltw/src/main/tinywrapper/CMakeLists.txt b/ltw/src/main/tinywrapper/CMakeLists.txt
+index fdabb43..fbd6175 100644
+--- a/ltw/src/main/tinywrapper/CMakeLists.txt
++++ b/ltw/src/main/tinywrapper/CMakeLists.txt
+@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
+ 
+ find_package(Git QUIET)
+ 
+-add_library(ltw SHARED basevertex.c blending.c egl.c framebuffer.c env.c glformats.c license_notice.c main.c multidraw.c of_buffer_copier.c proc.c query.c shader_wrapper.c string_utils.c stubs.c unpack.c vertexattrib.c)
++add_library(ltw SHARED basevertex.c bc_copies.c blending.c egl.c framebuffer.c env.c glformats.c license_notice.c main.c multidraw.c of_buffer_copier.c proc.c query.c shader_wrapper.c string_utils.c stubs.c unpack.c vertexattrib.c)
+ include_directories("${CMAKE_SOURCE_DIR}")
+ add_subdirectory(unordered_map)
+ add_subdirectory(vgpu_shaderconv)
+diff --git a/ltw/src/main/tinywrapper/bc_copies.c b/ltw/src/main/tinywrapper/bc_copies.c
+new file mode 100644
+index 0000000..7bb312d
+--- /dev/null
++++ b/ltw/src/main/tinywrapper/bc_copies.c
+@@ -0,0 +1,528 @@
++// Pocket Foundry: BC textures that can be read back, as desktop OpenGL allows and OpenGL ES doesn't. Factorio checks
++// its GPU texture compressor at every start by reading an atlas back (glGetCompressedTexImage,
++// GL_TEXTURE_COMPRESSED_IMAGE_SIZE, glGetTexImage); without an answer it aborts ("VideoBitmapOpenGL.cpp:267:
++// data.size() == size_t(size) + offset"). Every BC upload to a 2D texture is copied, into a deleted file as a game's
++// atlases are gigabytes, and the read-backs answered from the copy. Factorio also makes its empty BC atlases with
++// glTexImage2D, which in OpenGL ES takes no compressed format.
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include "GL/gl.h"
++#include <GLES3/gl3.h>
++#include "proc.h"
++#include "egl.h"
++#include "libraryinternal.h"
++#include "bc_copies.h"
++
++#ifndef GL_COMPRESSED_RGB_S3TC_DXT1_EXT
++#define GL_COMPRESSED_RGB_S3TC_DXT1_EXT 0x83F0
++#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
++#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
++#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
++#endif
++#ifndef GL_COMPRESSED_SRGB_S3TC_DXT1_EXT
++#define GL_COMPRESSED_SRGB_S3TC_DXT1_EXT 0x8C4C
++#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT 0x8C4D
++#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT 0x8C4E
++#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT 0x8C4F
++#endif
++#ifndef GL_COMPRESSED_RED_RGTC1
++#define GL_COMPRESSED_RED_RGTC1 0x8DBB
++#define GL_COMPRESSED_SIGNED_RED_RGTC1 0x8DBC
++#define GL_COMPRESSED_RG_RGTC2 0x8DBD
++#define GL_COMPRESSED_SIGNED_RG_RGTC2 0x8DBE
++#endif
++#ifndef GL_COMPRESSED_RGBA_BPTC_UNORM
++#define GL_COMPRESSED_RGBA_BPTC_UNORM 0x8E8C
++#define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM 0x8E8D
++#define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT 0x8E8E
++#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT 0x8E8F
++#endif
++#ifndef GL_TEXTURE_COMPRESSED_IMAGE_SIZE
++#define GL_TEXTURE_COMPRESSED_IMAGE_SIZE 0x86A0
++#define GL_TEXTURE_COMPRESSED 0x86A1
++#endif
++#ifndef GL_BGRA
++#define GL_BGRA 0x80E1
++#endif
++
++typedef struct {
++    GLuint texture;
++    GLint level;
++    GLenum format;
++    int width, height;
++    size_t size;
++    off_t offset;       // in the file, or -1: in memory
++    uint8_t *memory;
++} copy_t;
++
++static copy_t *copies;
++static size_t ncopies, room;
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static int store = -2;  // the file's descriptor; -2 not opened yet, -1 none
++static off_t store_end;
++
++static int block_bytes(GLenum format) {
++    switch (format) {
++    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_RED_RGTC1:
++    case GL_COMPRESSED_SIGNED_RED_RGTC1:
++        return 8;
++    case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
++    case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
++    case GL_COMPRESSED_RG_RGTC2:
++    case GL_COMPRESSED_SIGNED_RG_RGTC2:
++    case GL_COMPRESSED_RGBA_BPTC_UNORM:
++    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
++    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT:
++    case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++static size_t blocks_size(GLenum format, int width, int height) {
++    return (size_t)((width + 3) / 4) * ((height + 3) / 4) * block_bytes(format);
++}
++
++static bool listed(const char *extensions, const char *name) {
++    const size_t n = strlen(name);
++    for (const char *at = extensions; at && (at = strstr(at, name)); at += n)
++        if ((at == extensions || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) return true;
++    return false;
++}
++
++static bool native(GLenum format) {
++    static int s3tc = -1, s3tc_srgb, rgtc, bptc;
++    if (s3tc < 0) {
++        const char *e = (const char *)es3_functions.glGetString(GL_EXTENSIONS);
++        s3tc = listed(e, "GL_EXT_texture_compression_s3tc");
++        s3tc_srgb = listed(e, "GL_EXT_texture_compression_s3tc_srgb");
++        rgtc = listed(e, "GL_EXT_texture_compression_rgtc");
++        bptc = listed(e, "GL_EXT_texture_compression_bptc");
++        fprintf(stderr, "LTW BC: S3TC %s, sRGB S3TC %s, RGTC %s, BPTC %s\n", s3tc ? "yes" : "NO",
++                s3tc_srgb ? "yes" : "NO", rgtc ? "yes" : "NO", bptc ? "yes" : "NO");
++    }
++    switch (format) {
++    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
++    case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
++        return s3tc;
++    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
++    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
++        return s3tc_srgb;
++    case GL_COMPRESSED_RED_RGTC1:
++    case GL_COMPRESSED_SIGNED_RED_RGTC1:
++    case GL_COMPRESSED_RG_RGTC2:
++    case GL_COMPRESSED_SIGNED_RG_RGTC2:
++        return rgtc;
++    default:
++        return bptc;
++    }
++}
++
++static GLuint bound_2d(void) {
++    GLint texture = 0;
++    es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
++    return (GLuint)texture;
++}
++
++static copy_t *find(GLuint texture, GLint level) {
++    for (size_t i = 0; i < ncopies; i++)
++        if (copies[i].texture == texture && copies[i].level == level) return &copies[i];
++    return NULL;
++}
++
++static void drop(copy_t *c) {
++    if (c->offset >= 0) fallocate(store, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, c->offset, (off_t)c->size);
++    free(c->memory);
++    *c = copies[--ncopies];
++}
++
++// Room for a level's blocks, zeroed: at the file's end (a sparse extent), or in memory without it.
++static copy_t *add(GLuint texture, GLint level, GLenum format, int width, int height) {
++    copy_t *old = find(texture, level);
++    if (old) drop(old);
++    if (ncopies == room) {
++        size_t more = room ? room * 2 : 64;
++        copy_t *grown = realloc(copies, more * sizeof *grown);
++        if (!grown) return NULL;
++        copies = grown;
++        room = more;
++    }
++    copy_t *c = &copies[ncopies];
++    *c = (copy_t){texture, level, format, width, height, blocks_size(format, width, height), -1, NULL};
++    if (store == -2) {
++        store = -1;
++        const char *dir = getenv("TMPDIR");
++        if (dir) {
++            char path[4096];
++            snprintf(path, sizeof path, "%s/ltw-bc-copies-%d", dir, (int)getpid());
++            store = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++            if (store >= 0) unlink(path);
++        }
++        fprintf(stderr, "LTW BC: copies %s\n", store >= 0 ? "in a deleted file" : "in memory");
++    }
++    if (store >= 0 && ftruncate(store, store_end + (off_t)c->size) == 0) {
++        c->offset = store_end;
++        store_end += (off_t)c->size;
++    } else if (!(c->memory = calloc(1, c->size))) {
++        return NULL;
++    }
++    ncopies++;
++    return c;
++}
++
++static void write_blocks(copy_t *c, size_t at, const uint8_t *data, size_t n) {
++    if (at >= c->size) return;
++    if (n > c->size - at) n = c->size - at;
++    if (c->offset < 0) {
++        memcpy(c->memory + at, data, n);
++        return;
++    }
++    while (n) {
++        ssize_t done = pwrite(store, data, n, c->offset + (off_t)at);
++        if (done <= 0) return;
++        data += done;
++        at += (size_t)done;
++        n -= (size_t)done;
++    }
++}
++
++static uint8_t *read_blocks(const copy_t *c) {
++    uint8_t *out = malloc(c->size ? c->size : 1);
++    if (!out) return NULL;
++    if (c->offset < 0) return memcpy(out, c->memory, c->size);
++    for (size_t at = 0; at < c->size;) {
++        ssize_t done = pread(store, out + at, c->size - at, c->offset + (off_t)at);
++        if (done <= 0) {
++            free(out);
++            return NULL;
++        }
++        at += (size_t)done;
++    }
++    return out;
++}
++
++// The upload's bytes: from the bound unpack buffer at offset `data`, or from client memory. NULL for a level made
++// empty.
++static const uint8_t *source(const void *data, size_t size, bool *mapped) {
++    GLint unpack = 0;
++    es3_functions.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
++    *mapped = unpack != 0;
++    if (!unpack) return data;
++    return es3_functions.glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, (GLintptr)data, (GLsizeiptr)size, GL_MAP_READ_BIT);
++}
++
++static void source_done(const uint8_t *bytes, bool mapped) {
++    if (mapped && bytes) es3_functions.glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
++}
++
++// To the bound pack buffer at offset `pixels`, or to client memory.
++static void sink(void *pixels, const void *data, size_t size) {
++    GLint pack = 0;
++    es3_functions.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
++    if (pack) es3_functions.glBufferSubData(GL_PIXEL_PACK_BUFFER, (GLintptr)pixels, (GLsizeiptr)size, data);
++    else if (pixels) memcpy(pixels, data, size);
++}
++
++static void rgb565(uint16_t c, uint8_t *out) {
++    int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
++    out[0] = (uint8_t)(r << 3 | r >> 2);
++    out[1] = (uint8_t)(g << 2 | g >> 4);
++    out[2] = (uint8_t)(b << 3 | b >> 2);
++}
++
++// A BC1 colour block into 4x4 RGBA8; `four` forces four colours (BC2, BC3), `rgb` keeps alpha opaque.
++static void bc1(const uint8_t *b, uint8_t out[16][4], bool four, bool rgb) {
++    uint16_t c0 = (uint16_t)(b[0] | b[1] << 8), c1 = (uint16_t)(b[2] | b[3] << 8);
++    uint8_t p[4][4] = {{0}};
++    rgb565(c0, p[0]);
++    rgb565(c1, p[1]);
++    p[0][3] = p[1][3] = p[2][3] = p[3][3] = 255;
++    if (four || c0 > c1) {
++        for (int i = 0; i < 3; i++) {
++            p[2][i] = (uint8_t)((2 * p[0][i] + p[1][i]) / 3);
++            p[3][i] = (uint8_t)((p[0][i] + 2 * p[1][i]) / 3);
++        }
++    } else {
++        for (int i = 0; i < 3; i++) p[2][i] = (uint8_t)((p[0][i] + p[1][i]) / 2);
++        if (!rgb) p[3][3] = 0;
++    }
++    uint32_t indices = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
++    for (int t = 0; t < 16; t++) memcpy(out[t], p[(indices >> (2 * t)) & 3], 4);
++}
++
++static void bc4(const uint8_t *b, uint8_t out[16]) {
++    int r0 = b[0], r1 = b[1];
++    uint8_t p[8];
++    p[0] = (uint8_t)r0;
++    p[1] = (uint8_t)r1;
++    if (r0 > r1) {
++        for (int k = 1; k <= 6; k++) p[k + 1] = (uint8_t)(((7 - k) * r0 + k * r1) / 7);
++    } else {
++        for (int k = 1; k <= 4; k++) p[k + 1] = (uint8_t)(((5 - k) * r0 + k * r1) / 5);
++        p[6] = 0;
++        p[7] = 255;
++    }
++    uint64_t indices = 0;
++    for (int i = 0; i < 6; i++) indices |= (uint64_t)b[2 + i] << (8 * i);
++    for (int t = 0; t < 16; t++) out[t] = p[(indices >> (3 * t)) & 7];
++}
++
++static bool decode(const copy_t *c, const uint8_t *blocks, uint8_t *rgba) {
++    const int bb = block_bytes(c->format), bw = (c->width + 3) / 4, bh = (c->height + 3) / 4;
++    for (int by = 0; by < bh; by++) {
++        for (int bx = 0; bx < bw; bx++) {
++            const uint8_t *b = blocks + ((size_t)by * bw + bx) * bb;
++            uint8_t texels[16][4] = {{0}}, channel[16], second[16];
++            switch (c->format) {
++            case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
++            case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
++                bc1(b, texels, false, true);
++                break;
++            case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
++            case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT:
++                bc1(b, texels, false, false);
++                break;
++            case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
++            case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
++                bc1(b + 8, texels, true, true);
++                for (int t = 0; t < 16; t++) texels[t][3] = (uint8_t)(((b[t / 2] >> (4 * (t & 1))) & 15) * 17);
++                break;
++            case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
++            case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
++                bc1(b + 8, texels, true, true);
++                bc4(b, channel);
++                for (int t = 0; t < 16; t++) texels[t][3] = channel[t];
++                break;
++            case GL_COMPRESSED_RED_RGTC1:
++            case GL_COMPRESSED_SIGNED_RED_RGTC1:
++                bc4(b, channel);
++                for (int t = 0; t < 16; t++) texels[t][0] = channel[t], texels[t][3] = 255;
++                break;
++            case GL_COMPRESSED_RG_RGTC2:
++            case GL_COMPRESSED_SIGNED_RG_RGTC2:
++                bc4(b, channel);
++                bc4(b + 8, second);
++                for (int t = 0; t < 16; t++) texels[t][0] = channel[t], texels[t][1] = second[t], texels[t][3] = 255;
++                break;
++            default:
++                return false;   // BPTC: not decoded
++            }
++            for (int t = 0; t < 16; t++) {
++                int x = bx * 4 + t % 4, y = by * 4 + t / 4;
++                if (x < c->width && y < c->height) memcpy(&rgba[((size_t)y * c->width + x) * 4], texels[t], 4);
++            }
++        }
++    }
++    return true;
++}
++
++static void say_once(int *said, const char *what) {
++    if (*said) return;
++    *said = 1;
++    fprintf(stderr, "LTW BC: %s\n", what);
++}
++
++INTERNAL bool bc_tex_image_2d(GLenum target, GLint level, GLint *internalformat, GLsizei width, GLsizei height,
++                              GLenum *format, GLenum *type, const void *data) {
++    if (target != GL_TEXTURE_2D) return false;
++    const GLuint texture = bound_2d();
++    pthread_mutex_lock(&lock);
++    copy_t *old = find(texture, level);
++    if (old) drop(old);
++    pthread_mutex_unlock(&lock);
++    const int bb = block_bytes((GLenum)*internalformat);
++    if (!bb) return false;
++    GLint unpack = 0;
++    es3_functions.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
++    if (data || unpack || !native((GLenum)*internalformat)) {
++        // Pixels for the driver to compress, which OpenGL ES's doesn't, or a BC kind it lacks: uncompressed, in the
++        // channels the game passes.
++        static int said;
++        say_once(&said, native((GLenum)*internalformat)
++                 ? "a BC level the game gives pixels for is made uncompressed"
++                 : "this GPU lacks a BC kind the game makes; its uploads will fail");
++        switch (*format) {
++        case GL_RED: *internalformat = GL_R8; break;
++        case GL_RG: *internalformat = GL_RG8; break;
++        case GL_RGB: *internalformat = GL_RGB8; break;
++        default: *internalformat = GL_RGBA8; *format = GL_RGBA; break;
++        }
++        if (!data && !unpack) *type = GL_UNSIGNED_BYTE;
++        return false;
++    }
++    const GLsizei size = (GLsizei)blocks_size((GLenum)*internalformat, width, height);
++    es3_functions.glCompressedTexImage2D(target, level, (GLenum)*internalformat, width, height, 0, size, NULL);
++    if (es3_functions.glGetError() != GL_NO_ERROR) {
++        // Some drivers want the blocks: zeros, transparent black.
++        void *zeros = calloc(1, (size_t)size);
++        es3_functions.glCompressedTexImage2D(target, level, (GLenum)*internalformat, width, height, 0, size, zeros);
++        free(zeros);
++    }
++    return true;
++}
++
++void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
++                            GLint border, GLsizei imageSize, const void *data) {
++    if (!current_context) return;
++    es3_functions.glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
++    if (target != GL_TEXTURE_2D) return;
++    const GLuint texture = bound_2d();
++    pthread_mutex_lock(&lock);
++    copy_t *c = block_bytes(internalformat) ? add(texture, level, internalformat, width, height) : find(texture, level);
++    if (c && !block_bytes(internalformat)) drop(c);
++    else if (c) {
++        bool mapped;
++        const uint8_t *bytes = source(data, (size_t)imageSize, &mapped);
++        if (bytes) write_blocks(c, 0, bytes, (size_t)imageSize);
++        source_done(bytes, mapped);
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
++                               GLsizei height, GLenum format, GLsizei imageSize, const void *data) {
++    if (!current_context) return;
++    es3_functions.glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize, data);
++    const int bb = block_bytes(format);
++    if (target != GL_TEXTURE_2D || !bb) return;
++    const GLuint texture = bound_2d();
++    pthread_mutex_lock(&lock);
++    copy_t *c = find(texture, level);
++    if (!c || c->format != format) {
++        // Storage made by glTexStorage2D or empty: the level's size from the driver.
++        GLint w = 0, h = 0;
++        if (es3_functions.glGetTexLevelParameteriv) {
++            es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w);
++            es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h);
++        }
++        c = w > 0 && h > 0 ? add(texture, level, format, w, h) : NULL;
++    }
++    if (c) {
++        const int level_bw = (c->width + 3) / 4, bw = (width + 3) / 4, bh = (height + 3) / 4;
++        const int bx = xoffset / 4, by = yoffset / 4;
++        const size_t row = (size_t)bw * bb;
++        bool mapped;
++        const uint8_t *bytes = source(data, (size_t)imageSize, &mapped);
++        if (bytes && bx == 0 && bw == level_bw) {
++            write_blocks(c, (size_t)by * level_bw * bb, bytes, (size_t)imageSize < row * bh ? (size_t)imageSize : row * bh);
++        } else if (bytes) {
++            for (int r = 0; r < bh && (size_t)(r + 1) * row <= (size_t)imageSize; r++)
++                write_blocks(c, ((size_t)(by + r) * level_bw + bx) * bb, bytes + (size_t)r * row, row);
++        }
++        source_done(bytes, mapped);
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++void glGetCompressedTexImage(GLenum target, GLint level, void *img) {
++    if (!current_context || target != GL_TEXTURE_2D) return;
++    const GLuint texture = bound_2d();
++    pthread_mutex_lock(&lock);
++    copy_t *c = find(texture, level);
++    uint8_t *blocks = c ? read_blocks(c) : NULL;
++    if (blocks) {
++        fprintf(stderr, "LTW BC read back: %dx%d level %d, compressed\n", c->width, c->height, level);
++        sink(img, blocks, c->size);
++    } else {
++        fprintf(stderr, "LTW BC read back: texture %u level %d, compressed, but no copy of it\n", texture, level);
++    }
++    free(blocks);
++    pthread_mutex_unlock(&lock);
++}
++
++void glGetCompressedTexImageARB(GLenum target, GLint level, void *img) {
++    glGetCompressedTexImage(target, level, img);
++}
++
++// glGetTexLevelParameter's compressed pnames, which OpenGL ES lacks: true when answered here.
++INTERNAL bool bc_level_parameter(GLenum target, GLint level, GLenum pname, GLint *params) {
++    if (pname != GL_TEXTURE_COMPRESSED_IMAGE_SIZE && pname != GL_TEXTURE_COMPRESSED) return false;
++    GLenum format = 0;
++    GLint width = 0, height = 0;
++    if (target == GL_TEXTURE_2D) {
++        pthread_mutex_lock(&lock);
++        copy_t *c = find(bound_2d(), level);
++        if (c) format = c->format, width = c->width, height = c->height;
++        pthread_mutex_unlock(&lock);
++    }
++    if (!format && es3_functions.glGetTexLevelParameteriv) {
++        GLint internal = 0;
++        es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &internal);
++        es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &width);
++        es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &height);
++        format = (GLenum)internal;
++    }
++    const bool compressed = block_bytes(format) != 0;
++    *params = pname == GL_TEXTURE_COMPRESSED ? compressed : compressed ? (GLint)blocks_size(format, width, height) : 0;
++    return true;
++}
++
++// glGetTexImage of a BC level, decoded on the CPU: true when answered here.
++INTERNAL bool bc_get_tex_image(GLenum target, GLint level, GLenum format, GLenum type, void *pixels) {
++    if (target != GL_TEXTURE_2D || type != GL_UNSIGNED_BYTE) return false;
++    pthread_mutex_lock(&lock);
++    copy_t *found = find(bound_2d(), level), c = {0};
++    uint8_t *blocks = found ? read_blocks(found) : NULL;
++    if (found) c = *found;
++    pthread_mutex_unlock(&lock);
++    if (!blocks) return false;
++    uint8_t *rgba = calloc((size_t)c.width * c.height, 4);
++    bool done = rgba && decode(&c, blocks, rgba);
++    free(blocks);
++    if (done && (format == GL_RGBA || format == GL_BGRA)) {
++        if (format == GL_BGRA)
++            for (size_t i = 0; i < (size_t)c.width * c.height * 4; i += 4) {
++                uint8_t r = rgba[i];
++                rgba[i] = rgba[i + 2];
++                rgba[i + 2] = r;
++            }
++        sink(pixels, rgba, (size_t)c.width * c.height * 4);
++    } else if (done && (format == GL_RED || format == GL_RG)) {
++        GLint alignment = 4;
++        es3_functions.glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
++        const int channels = format == GL_RED ? 1 : 2;
++        const size_t row = ((size_t)c.width * channels + alignment - 1) / alignment * alignment;
++        uint8_t *out = calloc(row, (size_t)c.height);
++        if (out) {
++            for (int y = 0; y < c.height; y++)
++                for (int x = 0; x < c.width; x++)
++                    for (int k = 0; k < channels; k++)
++                        out[y * row + (size_t)x * channels + k] = rgba[((size_t)y * c.width + x) * 4 + k];
++            sink(pixels, out, row * c.height);
++        }
++        done = out != NULL;
++        free(out);
++    } else {
++        done = false;
++    }
++    free(rgba);
++    fprintf(stderr, "LTW BC read back: %dx%d level %d, decoded to 0x%x%s\n", c.width, c.height, level, format,
++            done ? "" : ": not done");
++    return done;
++}
++
++INTERNAL void bc_forget(GLsizei n, const GLuint *textures) {
++    pthread_mutex_lock(&lock);
++    for (GLsizei i = 0; i < n; i++)
++        for (size_t k = ncopies; k-- > 0;)
++            if (copies[k].texture == textures[i]) drop(&copies[k]);
++    pthread_mutex_unlock(&lock);
++}
+diff --git a/ltw/src/main/tinywrapper/bc_copies.h b/ltw/src/main/tinywrapper/bc_copies.h
+new file mode 100644
+index 0000000..2525e82
+--- /dev/null
++++ b/ltw/src/main/tinywrapper/bc_copies.h
+@@ -0,0 +1,20 @@
++#ifndef LTW_BC_COPIES_H
++#define LTW_BC_COPIES_H
++
++#include <stdbool.h>
++#include "GL/gl.h"
++
++bool bc_tex_image_2d(GLenum target, GLint level, GLint *internalformat, GLsizei width, GLsizei height,
++                     GLenum *format, GLenum *type, const void *data);
++bool bc_level_parameter(GLenum target, GLint level, GLenum pname, GLint *params);
++bool bc_get_tex_image(GLenum target, GLint level, GLenum format, GLenum type, void *pixels);
++void bc_forget(GLsizei n, const GLuint *textures);
++
++void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
++                            GLint border, GLsizei imageSize, const void *data);
++void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
++                               GLsizei height, GLenum format, GLsizei imageSize, const void *data);
++void glGetCompressedTexImage(GLenum target, GLint level, void *img);
++void glGetCompressedTexImageARB(GLenum target, GLint level, void *img);
++
++#endif
+diff --git a/ltw/src/main/tinywrapper/es3_overrides.h b/ltw/src/main/tinywrapper/es3_overrides.h
+index 60a4f5d..af3854c 100644
+--- a/ltw/src/main/tinywrapper/es3_overrides.h
++++ b/ltw/src/main/tinywrapper/es3_overrides.h
+@@ -34,6 +34,14 @@ void glGetQueryObjectiv( 	GLuint id,
+ void glDepthRange(GLdouble nearVal,
+                   GLdouble farVal);
+ 
++void glDeleteTextures(GLsizei n, const GLuint *textures);
++void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
++                            GLint border, GLsizei imageSize, const void *data);
++void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
++                               GLsizei height, GLenum format, GLsizei imageSize, const void *data);
++void glGetCompressedTexImage(GLenum target, GLint level, void *img);
++void glGetCompressedTexImageARB(GLenum target, GLint level, void *img);
++
+ GLESOVERRIDE(glClearDepth)
+ GLESOVERRIDE(glMapBuffer)
+ GLESOVERRIDE(glGetTexLevelParameteriv)
+@@ -145,3 +153,8 @@ GLESOVERRIDE(glGetUniformLocation)
+ GLESOVERRIDE(glGetUniformLocationARB)
+ GLESOVERRIDE(glTexImage3D)
+ GLESOVERRIDE(glTexSubImage3D)
++GLESOVERRIDE(glDeleteTextures)
++GLESOVERRIDE(glCompressedTexImage2D)
++GLESOVERRIDE(glCompressedTexSubImage2D)
++GLESOVERRIDE(glGetCompressedTexImage)
++GLESOVERRIDE(glGetCompressedTexImageARB)
+diff --git a/ltw/src/main/tinywrapper/main.c b/ltw/src/main/tinywrapper/main.c
+index 60b2115..6fa233e 100644
+--- a/ltw/src/main/tinywrapper/main.c
++++ b/ltw/src/main/tinywrapper/main.c
+@@ -18,6 +18,7 @@
+ #include "main.h"
+ #include "unpack.h"
+ #include "libraryinternal.h"
++#include "bc_copies.h"
+ #include "env.h"
+ 
+ #if defined(GIT_HASH) && defined(GIT_BRANCH)
+@@ -166,6 +167,11 @@ void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat
+         *params = (GLfloat) param;
+         return;
+     }
++    GLint compressed;
++    if(bc_level_parameter(target, level, pname, &compressed)) {
++        *params = (GLfloat) compressed;
++        return;
++    }
+     if(!check_texlevelparameter()) return;
+     es3_functions.glGetTexLevelParameterfv(target, level, pname, params);
+ }
+@@ -176,6 +182,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *p
+         proxy_getlevelparameter(target, level, pname, params);
+         return;
+     }
++    if(bc_level_parameter(target, level, pname, params)) return;
+     if(!check_texlevelparameter()) return;
+     es3_functions.glGetTexLevelParameteriv(target, level, pname, params);
+ 
+@@ -189,6 +196,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
+         current_context->proxy_intformat = internalformat;
+         return;
+     }
++    if(bc_tex_image_2d(target, level, &internalformat, width, height, &format, &type, data)) return;
+ 
+     // No data, just initialization
+     if(data == NULL) {
+@@ -567,6 +575,7 @@ void glDepthRange(GLdouble nearVal,
+ 
+ void glDeleteTextures(GLsizei n, const GLuint *textures) {
+     if(!current_context) return;
++    bc_forget(n, textures);
+     es3_functions.glDeleteTextures(n, textures);
+ }
+ 
+diff --git a/ltw/src/main/tinywrapper/of_buffer_copier.c b/ltw/src/main/tinywrapper/of_buffer_copier.c
+index 9ced364..37dbe39 100644
+--- a/ltw/src/main/tinywrapper/of_buffer_copier.c
++++ b/ltw/src/main/tinywrapper/of_buffer_copier.c
+@@ -10,6 +10,7 @@
+ #include "unpack.h"
+ #include "glformats.h"
+ #include "GL/gl.h"
++#include "bc_copies.h"
+ #include "main.h"
+ 
+ 
+@@ -70,6 +71,7 @@ void glGetTexImage( 	GLenum target,
+                        GLenum type,
+                        void * pixels) {
+     if(!current_context) return;
++    if(bc_get_tex_image(target, level, format, type, pixels)) return;
+     if(!current_context->es31) goto unsupported_esver;
+     if(format != GL_RGBA && format != GL_RGBA_INTEGER && type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT && type != GL_INT && type != GL_FLOAT) goto unsupported;
+     framebuffer_copier_t* copier = &current_context->framebuffer_copier;
