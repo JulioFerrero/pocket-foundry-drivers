@@ -10,7 +10,7 @@ drivers=$(cd "$here/../.." && pwd)
 runtime=$(cd "$drivers/../.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 ref=0d2adfb90f25dba459f6281c0170df09b4f49e8f
-patches="shader-source-pieces bool-vector-from-one-bool bc-read-back index-trees-only-for-outputs discard-new-storage"
+patches="shader-source-pieces bool-vector-from-one-bool bc-read-back index-trees-only-for-outputs discard-new-storage vector-comparisons"
 # The runtime image has no git: LTW is fetched here, into the output folder.
 src=$out/ltw-src
 rm -rf "$src" && mkdir -p "$src"
