@@ -1,0 +1,83 @@
+LTW: a texture's or sampler's GL_TEXTURE_LOD_BIAS goes to Adreno's GL_QCOM_texture_lod_bias.
+
+OpenGL ES has no LOD bias, and LTW dropped it on textures but passed sampler calls through. Factorio sets -0.484375 on
+each of its 14 sampler objects, and each gave GL_INVALID_ENUM in the game's log at start. Adreno's
+GL_QCOM_texture_lod_bias (0x8C96) is the same bias, taken by glTexParameterf and glSamplerParameterf, so with that
+extension the bias reaches the GPU and the ground draws a little sharper, as on desktop OpenGL; without it, a bias
+other than 0 is left out and said once.
+
+--- a/ltw/src/main/tinywrapper/es3_overrides.h
++++ b/ltw/src/main/tinywrapper/es3_overrides.h
+@@ -166,3 +166,7 @@
+ GLESOVERRIDE(glBufferData)
+ GLESOVERRIDE(glBufferSubData)
+ GLESOVERRIDE(glCopyBufferSubData)
++GLESOVERRIDE(glSamplerParameterf)
++GLESOVERRIDE(glSamplerParameteri)
++GLESOVERRIDE(glSamplerParameterfv)
++GLESOVERRIDE(glSamplerParameteriv)
+--- a/ltw/src/main/tinywrapper/main.c
++++ b/ltw/src/main/tinywrapper/main.c
+@@ -326,9 +326,23 @@
+ INTERNAL bool filter_params_integer(GLenum target, GLenum pname, GLint param) {
+     return true;
+ }
++#define GL_TEXTURE_LOD_BIAS_QCOM 0x8C96
++
++// OpenGL ES has no GL_TEXTURE_LOD_BIAS. Adreno's GL_QCOM_texture_lod_bias is the same bias under another name, taken by
++// glTexParameterf and glSamplerParameterf only.
++static bool qcom_lod_bias(void) {
++    static int has = -1;
++    if(has < 0) {
++        const char *extensions = (const char *) es3_functions.glGetString(GL_EXTENSIONS);
++        has = extensions && strstr(extensions, "GL_QCOM_texture_lod_bias");
++    }
++    return has;
++}
++
+ INTERNAL bool filter_params_float(GLenum target, GLenum pname, GLfloat param) {
+     if(pname == GL_TEXTURE_LOD_BIAS) {
+-        if(param != 0.0f) {
++        if(qcom_lod_bias()) es3_functions.glTexParameterf(target, GL_TEXTURE_LOD_BIAS_QCOM, param);
++        else if(param != 0.0f) {
+             static bool lodbias_trigger = false;
+             if(!lodbias_trigger) {
+                 printf("LTW: setting GL_TEXTURE_LOD_BIAS to nondefault value not supported\n");
+@@ -399,7 +413,37 @@
+     //remove_mipmaps(pname, params);
+     make_depthtex_nearest(target, pname, params);
+     es3_functions.glTexParameteriv(target, pname, params);
++}
++
++// Factorio sets a bias of -0.48 on each of its 14 samplers, for sharper sprites; passed as it was, each gave
++// GL_INVALID_ENUM at start.
++static bool sampler_keeps(GLuint sampler, GLenum pname, GLfloat param) {
++    if(pname != GL_TEXTURE_LOD_BIAS) return true;
++    static bool said;
++    if(qcom_lod_bias()) es3_functions.glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS_QCOM, param);
++    else if(param != 0.0f && !said) {
++        printf("LTW: a sampler's GL_TEXTURE_LOD_BIAS of %g is left out\n", param);
++        said = true;
++    }
++    return false;
++}
++void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {
++    if(!current_context || !sampler_keeps(sampler, pname, param)) return;
++    es3_functions.glSamplerParameterf(sampler, pname, param);
++}
++void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param) {
++    if(!current_context || !sampler_keeps(sampler, pname, (GLfloat) param)) return;
++    es3_functions.glSamplerParameteri(sampler, pname, param);
++}
++void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *params) {
++    if(!current_context || !sampler_keeps(sampler, pname, *params)) return;
++    es3_functions.glSamplerParameterfv(sampler, pname, params);
++}
++void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint *params) {
++    if(!current_context || !sampler_keeps(sampler, pname, (GLfloat) *params)) return;
++    es3_functions.glSamplerParameteriv(sampler, pname, params);
+ }
++
+ static bool trigger_gltexparameteri = false;
+ void glTexParameterIiv( 	GLenum target,
+                            GLenum pname,
