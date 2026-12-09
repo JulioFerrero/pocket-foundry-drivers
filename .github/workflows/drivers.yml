@@ -45,7 +45,7 @@ jobs:
       - name: Build ${{ matrix.driver }}
         run: |
           script=driver.sh
-          [ "$(jq -r .kind drivers/${{ matrix.driver }}.json)" = gles ] && script=gles.sh
+          case $(jq -r .kind drivers/${{ matrix.driver }}.json) in gles | ltw) script=gles.sh ;; esac
           docker run --rm -v "$PWD:/repo:ro" -v "$PWD/out:/out" pocketfoundry-build \
               bash /repo/build/$script /repo/drivers/${{ matrix.driver }}.json /out /out/runtime-libs.txt
       - uses: actions/upload-artifact@v7

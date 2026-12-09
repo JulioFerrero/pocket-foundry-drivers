@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds a gles driver from its JSON, as build/driver.sh does a Mesa one: MobileGlues with CMake, and gles/mgx11.c,
-# the EGL library the game's SDL loads to reach it, which shows the frames:
+# Builds a gles or ltw driver from its JSON, as build/driver.sh does a Mesa one: MobileGlues or LTW with CMake, and
+# gles/mgx11.c, the EGL library the game's SDL loads to reach it, which shows the frames:
 #   build/gles.sh /repo/drivers/mobileglues.json /out /out/runtime-libs.txt
 # Writes /out/<id>.tar.xz, the files the app installs, and /out/<id>.build.json.
 set -euo pipefail
@@ -35,7 +35,7 @@ cmake --build "$build" -j"$(nproc)"
 
 pkg=/build/$id-package
 rm -rf "$pkg" && mkdir -p "$pkg"
-cp "$build/libmobileglues.so" "$pkg/"
+cp "$build/$(spec '.build.library // "libmobileglues.so"')" "$pkg/"
 gcc -O2 -shared -fPIC -fvisibility=hidden -Wall -Werror -o "$pkg/libmgx11.so" /repo/gles/mgx11.c \
     -ldl -lX11 -lxcb -lxcb-dri3 -lxcb-present -lpthread
 strip --strip-unneeded "$pkg"/*.so
@@ -55,7 +55,7 @@ if [ -n "$runtime_libs" ]; then
     [ -z "$missing" ] || { echo "Not in the app's runtime: $missing"; exit 1; }
 fi
 
-version=$(spec .version)
+version=$(spec '.version // ""')
 tar -C "$pkg" -cf - . | xz -9e -T0 > "$out/$id.tar.xz"
 jq -n --arg version "$version" --arg built "$(date -u +%F)" \
       --arg sha256 "$(sha256sum "$out/$id.tar.xz" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$out/$id.tar.xz")" \

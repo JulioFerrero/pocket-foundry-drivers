@@ -1,0 +1,58 @@
+{
+  "name": "LTW",
+  "kind": "ltw",
+  "testing": true,
+  "about": "The phone's own OpenGL ES driver, without Zink or Vulkan: MojoLauncher's LTW, made for Minecraft, turns the game's OpenGL into it, through libhybris. Only for Adreno, which reads the game's compressed textures itself.",
+  "madeBy": "MojoLauncher",
+  "licence": "LGPL-3.0",
+  "for": "Adreno",
+  "gpus": ["*Adreno*"],
+  "priority": 10,
+  "settings": [
+    {
+      "id": "wait",
+      "label": "Wait for each frame",
+      "about": "Off, the processor draws the next frame while the GPU finishes this one. On, each frame shows as soon as it's drawn, which can be smoother on a phone already at 60 FPS.",
+      "env": {"MGX11_OVERLAP": "0"}
+    }
+  ],
+  "source": {
+    "git": "https://github.com/MojoLauncher/LTW",
+    "ref": "0d2adfb90f25dba459f6281c0170df09b4f49e8f"
+  },
+  "build": {
+    "packages": [
+      "libegl-dev",
+      "libgles-dev",
+      "libx11-dev",
+      "libxcb1-dev",
+      "libxcb-dri3-dev",
+      "libxcb-present-dev"
+    ],
+    "cmake": "ltw/src/main/tinywrapper",
+    "library": "libltw.so",
+    "patches": [
+      "patches/ltw-shader-source-pieces.patch",
+      "patches/ltw-bool-vector-from-one-bool.patch",
+      "patches/ltw-bc-read-back.patch",
+      "patches/ltw-index-trees-only-for-outputs.patch",
+      "patches/ltw-discard-new-storage.patch",
+      "patches/ltw-vector-comparisons.patch",
+      "patches/ltw-sampler-lod-bias.patch"
+    ],
+    "licences": [
+      "LICENSE"
+    ]
+  },
+  "tested": [
+    {
+      "phone": "vivo X200 Ultra",
+      "gpu": "Adreno 830",
+      "android": 16,
+      "result": "plays",
+      "fps": "60",
+      "app": "0.9.7-beta.10",
+      "date": "2026-12-09"
+    }
+  ]
+}
