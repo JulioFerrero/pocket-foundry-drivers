@@ -46,7 +46,10 @@
       "patches/mobileglues-bc4-bc5-as-eac.patch",
       "patches/mobileglues-encoder-batches.patch",
       "patches/mobileglues-half-atlases-2.0.1.patch",
-      "patches/mobileglues-rgba-as-astc.patch"
+      "patches/mobileglues-rgba-as-astc.patch",
+      "patches/mobileglues-read-back-scratch-returned.patch",
+      "patches/mobileglues-encoder-scratch.patch",
+      "patches/mobileglues-texture-bytes.patch"
     ],
     "licences": [
       "LICENSE",

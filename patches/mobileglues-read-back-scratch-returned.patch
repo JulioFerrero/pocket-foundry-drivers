@@ -1,0 +1,20 @@
+MobileGlues: the read-back scratch given back once a big read-back is done: 64 MB of the game's RAM for the whole game.
+
+A pixel transfer to client memory goes through a scratch buffer MobileGlues keeps for its thread, and a large one was
+let go only when a smaller transfer came after it on that thread. Factorio reads one 4096x4096 atlas back as it finishes
+loading and little after, so its 64 MB stayed for the whole game. It's let go at the end of every read-back now, when
+it's large; a game reads back seldom.
+
+diff --git a/MobileGlues-cpp/gl/transfer.cpp b/MobileGlues-cpp/gl/transfer.cpp
+index 36f82d9..9176f11 100644
+--- a/MobileGlues-cpp/gl/transfer.cpp
++++ b/MobileGlues-cpp/gl/transfer.cpp
+@@ -759,5 +759,8 @@ bool mg_transfer_readback(GLint x, GLint y, GLsizei width, GLsizei height, GLenu
+     }
+ 
+     if (mapped) GLES.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++    // A game reads back seldom: Factorio one 4096x4096 atlas as it finishes loading, whose 64 MB stayed for the
++    // whole game when no smaller transfer followed on that thread.
++    scratch_release_if_large(0);
+     return true;
+ }

@@ -1,0 +1,582 @@
+MobileGlues: the ASTC and EAC encoder without arrays of its own: 11 MB of the GPU's memory for the whole game, not 84.
+A Mali driver keeps a compute shader's per-thread memory (its arrays, and what it spills) for every thread the GPU can
+run, rounded up to a power of two, and gives it back only when the process ends. On a Xiaomi 12T's Mali-G610 the
+encoder's arrays, about 1.5 KB a thread, held 84 MB from the check MobileGlues makes as it starts: an empty window
+through MobileGlues took 147 MB of GPU memory, against 33 drawing on the driver alone. Texels are now one word each,
+a BC block's decoded a texel at a time where they're read, a partition's endpoints two values, not an array of two,
+the ISE values four to a word and the EAC sets and rows plain values: 11 MB. Every block encodes to the same bits as
+before on the Mali-G610 (BC1, BC2, BC3, BC4, BC5 and RGBA8, halved and not, 16,384 blocks each), and a batch in less
+time: BC1 2.6 ms instead of 6.5, halved 3.1 instead of 10.2.
+diff --git a/MobileGlues-cpp/gl/bc_astc.cpp b/MobileGlues-cpp/gl/bc_astc.cpp
+--- a/MobileGlues-cpp/gl/bc_astc.cpp
++++ b/MobileGlues-cpp/gl/bc_astc.cpp
+@@ -75,8 +75,11 @@
+ layout(location = 3) uniform uint u_dst;   /* and its first word in dst */
+ layout(location = 4) uniform uvec2 u_region;
+ const uint BC_QUALITY = 1u;
+-ivec4 g_px[16];
+-vec4 g_eac[4];   /* one channel of a BC4 or BC5 block, a row each, in EAC R11's units */
++uint g_px[16];   /* a word a texel, not an ivec4: Mali keeps a thread's arrays in memory for every thread the GPU
++                  * can run, rounded up to a power of two, until the process ends (84 MB on a Mali-G610) */
++ivec4 px(uint p) { uint w = g_px[p]; return ivec4(int(w & 255u), int((w >> 8) & 255u), int((w >> 16) & 255u), int(w >> 24)); }
++uint pack(ivec4 v) { return uint(v.r) | (uint(v.g) << 8) | (uint(v.b) << 16) | (uint(v.a) << 24); }
++vec4 g_eac0, g_eac1, g_eac2, g_eac3;   /* one channel of a BC4 or BC5 block in EAC R11's units, not an array (g_px) */
+ )GLSL";
+ 
+ // EAC R11 (Khronos Data Format Specification, ETC2's "R11 EAC"): a block is a base codeword, a multiplier and one of
+@@ -87,8 +90,12 @@
+ // tries, each without branches (a slower search made Factorio's sprite loading take twice as long on a Mali-G610).
+ const char kEac[] = R"GLSL(
+ /* The sets' four magnitudes, a nibble each from the smallest: modifiers 0-3 are their negatives, 4-7 one less. */
+-const uint EAC_SETS[16] = uint[16](0xF963u, 0xDA73u, 0xD852u, 0xD642u, 0xC863u, 0xB973u, 0xB874u, 0xB853u,
+-                                   0xA862u, 0xA852u, 0xA842u, 0xA752u, 0xA743u, 0xA321u, 0x9864u, 0x9753u);
++uint eac_set(uint s)   /* not a table: an array (g_px) */
++{
++    uint w = s < 8u ? (s < 4u ? (s < 2u ? 0xDA73F963u : 0xD642D852u) : (s < 6u ? 0xB973C863u : 0xB853B874u))
++                    : (s < 12u ? (s < 10u ? 0xA852A862u : 0xA752A842u) : (s < 14u ? 0xA321A743u : 0x97539864u));
++    return (s & 1u) == 0u ? w & 0xffffu : w >> 16;
++}
+ 
+ vec4 eac_magnitudes(uint set)
+ {
+@@ -122,8 +129,8 @@
+ {
+     vec4 neg, pos;
+     eac_values(base, multiplier, set, neg, pos);
+-    return eac_row(g_eac[0], neg, pos) + eac_row(g_eac[1], neg, pos) + eac_row(g_eac[2], neg, pos) +
+-           eac_row(g_eac[3], neg, pos);
++    return eac_row(g_eac0, neg, pos) + eac_row(g_eac1, neg, pos) + eac_row(g_eac2, neg, pos) +
++           eac_row(g_eac3, neg, pos);
+ }
+ 
+ uint eac_bytes(uint v)   /* a block's word as it lies in memory: EAC is big-endian */
+@@ -134,34 +141,36 @@
+ /* g_eac as an EAC R11 block, its two words in memory order. */
+ uvec2 eac_encode()
+ {
+-    vec4 lo4 = min(min(g_eac[0], g_eac[1]), min(g_eac[2], g_eac[3]));
+-    vec4 hi4 = max(max(g_eac[0], g_eac[1]), max(g_eac[2], g_eac[3]));
++    vec4 lo4 = min(min(g_eac0, g_eac1), min(g_eac2, g_eac3));
++    vec4 hi4 = max(max(g_eac0, g_eac1), max(g_eac2, g_eac3));
+     float lo = min(min(lo4.x, lo4.y), min(lo4.z, lo4.w)), hi = max(max(hi4.x, hi4.y), max(hi4.z, hi4.w));
+     float best = 1e30;
+     int bb = 0, bm = 0;
+     uint bs = 0u;
+     for (uint s = 0u; s < 16u && best > 0.0; s++) {
+-        vec4 m = eac_magnitudes(EAC_SETS[s]);
++        vec4 m = eac_magnitudes(eac_set(s));
+         float low = -m.w, high = m.w - 1.0;   /* the set's most negative and most positive modifiers */
+         int spanning = int(round((hi - lo) / ((high - low) * 8.0)));
+         for (int k = max(spanning - 2, 0); k <= min(spanning + 2, 15); k++) {
+             float step = k == 0 ? 1.0 : float(k * 8);
+             int base = clamp(int(round((0.5 * (lo + hi) - 0.5 * (low + high) * step - 4.0) / 8.0)), 0, 255);
+-            float error = eac_error(base, k, EAC_SETS[s]);
++            float error = eac_error(base, k, eac_set(s));
+             if (error < best) { best = error; bb = base; bm = k; bs = s; }
+         }
+     }
+     int centred = bb;
+     for (int b = max(centred - 1, 0); b <= min(centred + 1, 255) && best > 0.0; b += 2) {
+-        float error = eac_error(b, bm, EAC_SETS[bs]);
++        float error = eac_error(b, bm, eac_set(bs));
+         if (error < best) { best = error; bb = b; }
+     }
+     /* Each texel's modifier, 3 bits at 45 - 3 * (x * 4 + y) of the 48 below the header. */
+     vec4 neg, pos;
+-    eac_values(bb, bm, EAC_SETS[bs], neg, pos);
++    eac_values(bb, bm, eac_set(bs), neg, pos);
+     uint top = (uint(bb) << 24) | (uint(bm) << 20) | (bs << 16), low = 0u;
+     for (uint t = 0u; t < 16u; t++) {
+-        float v = g_eac[t >> 2u][t & 3u];
++        uint row = t >> 2u, col = t & 3u;
++        vec4 r = row == 0u ? g_eac0 : (row == 1u ? g_eac1 : (row == 2u ? g_eac2 : g_eac3));
++        float v = col == 0u ? r.x : (col == 1u ? r.y : (col == 2u ? r.z : r.w));
+         vec4 a = vec4(v) - neg, b = vec4(v) - pos;
+         a *= a;
+         b *= b;
+@@ -186,25 +195,30 @@
+ 
+ /* A BC4 block's channel into g_eac: its eight values (or six, 0 and 255) unrounded, 0..255 as 0..2047. Indices are 3
+  * bits each from bit 16 of the 64-bit block. */
+-void bc4_channel(uint w0, uint w1)
++float bc4_value(uint w0, uint w1, uint t)
+ {
+     float r0 = float(w0 & 0xffu), r1 = float((w0 >> 8) & 0xffu);
+-    float p[8];
+-    p[0] = r0;
+-    p[1] = r1;
+-    if (r0 > r1) {
+-        for (int k = 1; k <= 6; k++) p[k + 1] = (float(7 - k) * r0 + float(k) * r1) / 7.0;
+-    } else {
+-        for (int k = 1; k <= 4; k++) p[k + 1] = (float(5 - k) * r0 + float(k) * r1) / 5.0;
+-        p[6] = 0.0;
+-        p[7] = 255.0;
+-    }
+-    for (uint t = 0u; t < 16u; t++) {
+-        uint at = 16u + 3u * t;
+-        uint v = at >= 32u ? w1 >> (at - 32u) : (w0 >> at) | (at > 29u ? w1 << (32u - at) : 0u);
+-        g_eac[t >> 2u][t & 3u] = p[v & 7u] * (2047.0 / 255.0);
+-    }
++    uint at = 16u + 3u * t;
++    int v = int((at >= 32u ? w1 >> (at - 32u) : (w0 >> at) | (at > 29u ? w1 << (32u - at) : 0u)) & 7u), k = v - 1;
++    float r = v == 0 ? r0 : (v == 1 ? r1 : (r0 > r1 ? (float(7 - k) * r0 + float(k) * r1) / 7.0
++                                                   : (v < 6 ? (float(5 - k) * r0 + float(k) * r1) / 5.0
++                                                            : (v == 6 ? 0.0 : 255.0))));
++    return r * (2047.0 / 255.0);
+ }
++
++vec4 bc4_row(uint w0, uint w1, uint row)
++{
++    return vec4(bc4_value(w0, w1, 4u * row), bc4_value(w0, w1, 4u * row + 1u), bc4_value(w0, w1, 4u * row + 2u),
++                bc4_value(w0, w1, 4u * row + 3u));
++}
++
++void bc4_channel(uint w0, uint w1)
++{
++    g_eac0 = bc4_row(w0, w1, 0u);
++    g_eac1 = bc4_row(w0, w1, 1u);
++    g_eac2 = bc4_row(w0, w1, 2u);
++    g_eac3 = bc4_row(w0, w1, 3u);
++}
+ )GLSL";
+ 
+ const char kDecoder[] = R"GLSL(
+@@ -214,71 +228,39 @@
+     return ivec3((v.r << 3) | (v.r >> 2), (v.g << 2) | (v.g >> 4), (v.b << 3) | (v.b >> 2));
+ }
+ 
+-/* bc_shadow.cpp's bc1(): four colours, or three and black, transparent unless rgb */
+-void colour(uint c01, uint indices, bool four, bool rgb)
++/* As bc_shadow.cpp's bc1() and bc4(), a texel at a time: the block decoded whole would be an array (g_px). */
++uint bc_texel(uint s, uint t)
+ {
++    bool four = u_kind >= 2u;
++    uint c01 = src.w[s + (four ? 2u : 0u)], indices = src.w[s + (four ? 3u : 1u)];
+     uint c0 = c01 & 0xffffu, c1 = c01 >> 16;
+     ivec3 a = rgb565(c0), b = rgb565(c1);
+-    ivec4 p[4];
+-    p[0] = ivec4(a, 255);
+-    p[1] = ivec4(b, 255);
+-    if (four || c0 > c1) {
+-        p[2] = ivec4((2 * a + b) / 3, 255);
+-        p[3] = ivec4((a + 2 * b) / 3, 255);
++    uint i = (indices >> (2u * t)) & 3u;
++    ivec4 v = i == 0u ? ivec4(a, 255) : (i == 1u ? ivec4(b, 255)
++            : (four || c0 > c1 ? (i == 2u ? ivec4((2 * a + b) / 3, 255) : ivec4((a + 2 * b) / 3, 255))
++                               : (i == 2u ? ivec4((a + b) / 2, 255) : ivec4(0, 0, 0, u_kind == 0u ? 255 : 0))));
++    uint texel = pack(v);
++    if (!four) return texel;
++    uint w0 = src.w[s], w1 = src.w[s + 1u], alpha;
++    if (u_kind == 2u) {
++        alpha = ((t < 8u ? w0 >> (4u * t) : w1 >> (4u * (t - 8u))) & 15u) * 17u;
+     } else {
+-        p[2] = ivec4((a + b) / 2, 255);
+-        p[3] = ivec4(0, 0, 0, rgb ? 255 : 0);
+-    }
+-    for (uint t = 0u; t < 16u; t++) g_px[t] = p[(indices >> (2u * t)) & 3u];
+-}
+-
+-void alpha_bc2(uint w0, uint w1)
+-{
+-    for (uint t = 0u; t < 16u; t++)
+-        g_px[t].a = int(((t < 8u ? w0 >> (4u * t) : w1 >> (4u * (t - 8u))) & 15u) * 17u);
+-}
+-
+-/* bc_shadow.cpp's bc4(), into alpha: 3-bit indices from bit 16 of the 64-bit block */
+-void alpha_bc3(uint w0, uint w1)
+-{
+-    int a0 = int(w0 & 0xffu), a1 = int((w0 >> 8) & 0xffu);
+-    int p[8];
+-    p[0] = a0;
+-    p[1] = a1;
+-    if (a0 > a1) {
+-        for (int k = 1; k <= 6; k++) p[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+-    } else {
+-        for (int k = 1; k <= 4; k++) p[k + 1] = ((5 - k) * a0 + k * a1) / 5;
+-        p[6] = 0;
+-        p[7] = 255;
+-    }
+-    for (uint t = 0u; t < 16u; t++) {
++        int a0 = int(w0 & 0xffu), a1 = int((w0 >> 8) & 0xffu);
+         uint at = 16u + 3u * t;
+-        uint v = at >= 32u ? w1 >> (at - 32u) : (w0 >> at) | (at > 29u ? w1 << (32u - at) : 0u);
+-        g_px[t].a = p[v & 7u];
++        int x = int((at >= 32u ? w1 >> (at - 32u) : (w0 >> at) | (at > 29u ? w1 << (32u - at) : 0u)) & 7u), k = x - 1;
++        alpha = uint(x == 0 ? a0 : (x == 1 ? a1 : (a0 > a1 ? ((7 - k) * a0 + k * a1) / 7
++                                                         : (x < 6 ? ((5 - k) * a0 + k * a1) / 5 : (x == 6 ? 0 : 255)))));
+     }
++    return (texel & 0xffffffu) | (alpha << 24);
+ }
+ 
++ivec4 unpack(uint w) { return ivec4(int(w & 255u), int((w >> 8) & 255u), int((w >> 16) & 255u), int(w >> 24)); }
++
+ /* Where the game's block [g] of a halved job's region starts in src: past an odd edge, the last one again. */
+ uint src_block(uvec2 g, uint words)
+ {
+     g = min(g, u_region - 1u);
+     return u_src + (g.y * u_region.x + g.x) * words;
+-}
+-
+-/* The BC1-BC3 block at word [s] into g_px. Copied out first: Mali's compiler refuses a read-only buffer's words as
+- * function arguments ("Function call discards 'readonly' access qualifier"). */
+-void decode_bc(uint s)
+-{
+-    if (u_kind < 2u) {
+-        uint c01 = src.w[s], indices = src.w[s + 1u];
+-        colour(c01, indices, false, u_kind == 0u);
+-    } else {
+-        uint a0 = src.w[s], a1 = src.w[s + 1u], c01 = src.w[s + 2u], indices = src.w[s + 3u];
+-        colour(c01, indices, true, true);
+-        if (u_kind == 2u) alpha_bc2(a0, a1);
+-        else alpha_bc3(a0, a1);
+-    }
+ }
+ 
+ void main()
+@@ -292,21 +274,29 @@
+         bool two = u_kind == 5u;
+         uint words = two ? 4u : 2u, o = u_dst + words * i;
+         for (uint c = 0u; c < (two ? 2u : 1u); c++) {
+-            vec4 sum[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
++            vec4 sum0 = vec4(0.0), sum1 = vec4(0.0), sum2 = vec4(0.0), sum3 = vec4(0.0);
+             for (uint q = 0u; q < (halved ? 4u : 1u); q++) {   /* one call to the decoder, as below */
+                 uvec2 d = uvec2(q & 1u, q >> 1u);
+                 uint s = (halved ? src_block(2u * at + d, words) : u_src + words * i) + 2u * c;
+                 uint w0 = src.w[s], w1 = src.w[s + 1u];
+                 bc4_channel(w0, w1);
+-                for (uint r = 0u; r < 4u && halved; r++) {
+-                    vec4 row = g_eac[r];
+-                    vec2 pair = vec2(row.x + row.y, row.z + row.w);
+-                    uint into = 2u * d.y + (r >> 1u);
+-                    if (d.x == 0u) sum[into].xy += pair;
+-                    else sum[into].zw += pair;
++                if (!halved) break;
++                vec2 p0 = vec2(g_eac0.x + g_eac0.y, g_eac0.z + g_eac0.w), p1 = vec2(g_eac1.x + g_eac1.y, g_eac1.z + g_eac1.w),
++                     p2 = vec2(g_eac2.x + g_eac2.y, g_eac2.z + g_eac2.w), p3 = vec2(g_eac3.x + g_eac3.y, g_eac3.z + g_eac3.w);
++                if (d.y == 0u) {
++                    if (d.x == 0u) { sum0.xy += p0; sum0.xy += p1; sum1.xy += p2; sum1.xy += p3; }
++                    else { sum0.zw += p0; sum0.zw += p1; sum1.zw += p2; sum1.zw += p3; }
++                } else {
++                    if (d.x == 0u) { sum2.xy += p0; sum2.xy += p1; sum3.xy += p2; sum3.xy += p3; }
++                    else { sum2.zw += p0; sum2.zw += p1; sum3.zw += p2; sum3.zw += p3; }
+                 }
+             }
+-            for (uint r = 0u; r < 4u && halved; r++) g_eac[r] = sum[r] * 0.25;
++            if (halved) {
++                g_eac0 = sum0 * 0.25;
++                g_eac1 = sum1 * 0.25;
++                g_eac2 = sum2 * 0.25;
++                g_eac3 = sum3 * 0.25;
++            }
+             uvec2 e = eac_encode();
+             dst.w[o + 2u * c] = e.x;
+             dst.w[o + 2u * c + 1u] = e.y;
+@@ -321,20 +311,23 @@
+         uint s = u_src + 16u * i;
+         for (uint t = 0u; t < 16u; t++) {
+             uint w = src.w[s + t];
+-            g_px[t] = ivec4(int(w & 255u), int((w >> 8) & 255u), int((w >> 16) & 255u), int(w >> 24));
++            g_px[t] = w;
+         }
+     } else {
+-        ivec4 sum[16];
+-        for (uint t = 0u; t < 16u; t++) sum[t] = ivec4(0);
+         for (uint q = 0u; q < (halved ? 4u : 1u); q++) {
+             uvec2 d = uvec2(q & 1u, q >> 1u);
+-            decode_bc(halved ? src_block(2u * at + d, words) : u_src + words * i);
+-            for (uint t = 0u; t < 16u && halved; t++) {
+-                uint k = (2u * d.y + ((t >> 2u) >> 1u)) * 4u + 2u * d.x + ((t & 3u) >> 1u);
+-                sum[k] += g_px[t];
++            uint s = halved ? src_block(2u * at + d, words) : u_src + words * i;
++            if (!halved) {
++                for (uint t = 0u; t < 16u; t++) g_px[t] = bc_texel(s, t);
++                break;
++            }
++            for (uint k = 0u; k < 4u; k++) {
++                uint t = (k >> 1u) * 8u + (k & 1u) * 2u;   /* the 2x2's first texel in the game's block */
++                ivec4 v = (unpack(bc_texel(s, t)) + unpack(bc_texel(s, t + 1u)) + unpack(bc_texel(s, t + 4u)) +
++                           unpack(bc_texel(s, t + 5u)) + 2) / 4;
++                g_px[(2u * d.y + (k >> 1u)) * 4u + 2u * d.x + (k & 1u)] = pack(v);
+             }
+         }
+-        for (uint t = 0u; t < 16u && halved; t++) g_px[t] = (sum[t] + 2) / 4;
+     }
+     uint o = u_dst + 4u * i;
+     uvec4 b = astc_encode(~0u, false);
+diff --git a/MobileGlues-cpp/gl/bc_astc_encoder.inc b/MobileGlues-cpp/gl/bc_astc_encoder.inc
+--- a/MobileGlues-cpp/gl/bc_astc_encoder.inc
++++ b/MobileGlues-cpp/gl/bc_astc_encoder.inc
+@@ -110,7 +110,7 @@
+     float n = 0.0;
+     for (uint p = 0u; p < 16u; p++) {
+         if (!astc_in(p, part)) continue;
+-        vec4 v = vec4(g_px[p]);
++        vec4 v = vec4(px(p));
+         c += v;
+         mn = min(mn, v);
+         mx = max(mx, v);
+@@ -120,7 +120,7 @@
+     mat4 cov = mat4(0.0);
+     for (uint p = 0u; p < 16u; p++) {
+         if (!astc_in(p, part)) continue;
+-        vec4 d = (vec4(g_px[p]) - c) * m;
++        vec4 d = (vec4(px(p)) - c) * m;
+         cov += outerProduct(d, d);
+     }
+     vec4 ax = (mx - mn) * m;
+@@ -137,7 +137,7 @@
+     float t0 = 1e9, t1 = -1e9;
+     for (uint p = 0u; p < 16u; p++) {
+         if (!astc_in(p, part)) continue;
+-        float t = dot((vec4(g_px[p]) - c) * m, ax);
++        float t = dot((vec4(px(p)) - c) * m, ax);
+         t0 = min(t0, t);
+         t1 = max(t1, t);
+     }
+@@ -181,22 +181,36 @@
+ /* Endpoints in BISE: 8 bits each, quints (QUANT_40: 3 bits) in groups of 3, or trits (QUANT_48:
+  * 4 bits, QUANT_192: 6 bits) in groups of 5, each value's bits followed by its share of the group's
+  * Q (3, 2, 2 bits) or T (2, 2, 1, 2, 1). */
+-uint g_v[16]; /* astc_ise's values, with the others below a global, not an array argument (PowerVR) */
+-vec4 g_d0[2], g_d1[2], g_r0[2], g_r1[2];
++uint g_v0, g_v1, g_v2, g_v3; /* astc_ise's 16 values, under 256, four a word: not an array (g_px) */
++uint v_get(uint i)
++{
++    uint w = i < 8u ? (i < 4u ? g_v0 : g_v1) : (i < 12u ? g_v2 : g_v3);
++    return (w >> (8u * (i & 3u))) & 255u;
++}
++void v_set(uint i, uint v)
++{
++    uint sh = 8u * (i & 3u), keep = ~(255u << sh), put = v << sh;
++    if (i < 4u) g_v0 = (g_v0 & keep) | put;
++    else if (i < 8u) g_v1 = (g_v1 & keep) | put;
++    else if (i < 12u) g_v2 = (g_v2 & keep) | put;
++    else g_v3 = (g_v3 & keep) | put;
++}
++vec4 g_d0a, g_d0b, g_d1a, g_d1b, g_r0a, g_r0b, g_r1a, g_r1b;   /* each partition's: not arrays (g_px) */
+ 
+ uint astc_ise(inout uvec4 b, uint pos, uint q, uint n)
+ {
+     if (q == 256u) {
+-        for (uint i = 0u; i < n; i++) astc_put(b, pos + 8u * i, 8u, g_v[i]);
++        for (uint i = 0u; i < n; i++) astc_put(b, pos + 8u * i, 8u, v_get(i));
+         return pos + 8u * n;
+     }
+     uint nb = q == 40u ? 3u : (q == 48u ? 4u : 6u), gs = q == 40u ? 3u : 5u;
+     for (uint g = 0u; g < n; g += gs) {
+-        uint x[5];
+-        for (uint j = 0u; j < 5u; j++) x[j] = g + j < n ? g_v[g + j] >> nb : 0u;
+-        uint tq = q == 40u ? astc_quints(x[0], x[1], x[2]) : astc_trits(x[0], x[1], x[2], x[3], x[4]);
++        uint x0 = g < n ? v_get(g) >> nb : 0u, x1 = g + 1u < n ? v_get(g + 1u) >> nb : 0u,
++             x2 = g + 2u < n ? v_get(g + 2u) >> nb : 0u, x3 = g + 3u < n ? v_get(g + 3u) >> nb : 0u,
++             x4 = g + 4u < n ? v_get(g + 4u) >> nb : 0u;
++        uint tq = q == 40u ? astc_quints(x0, x1, x2) : astc_trits(x0, x1, x2, x3, x4);
+         for (uint j = 0u; j < gs && g + j < n; j++) {
+-            astc_put(b, pos, nb, g_v[g + j]);
++            astc_put(b, pos, nb, v_get(g + j));
+             pos += nb;
+             uint k = q == 40u ? (j == 0u ? 3u : 2u) : (j == 2u || j == 4u ? 1u : 2u);
+             uint sh = q == 40u ? (j == 0u ? 0u : 2u * j + 1u) : 2u * j - (j >= 3u ? 1u : 0u);
+@@ -240,16 +254,13 @@
+     float e = 0.0;
+     vec4 rest = vec4(1.0) - m;
+     if (dual) rest.a = 0.0;
+-    vec4 ax[2], s0[2], s1[2];
+-    float sa[2], sb[2], sc[2];
+-    for (uint k = 0u; k < 2u; k++) {
+-        ax[k] = (g_d1[k] - g_d0[k]) * m;
+-        float l = dot(ax[k], ax[k]);
+-        ax[k] *= l > 0.0 ? 1.0 / l : 0.0;
+-        s0[k] = s1[k] = vec4(0.0);
+-        sa[k] = sb[k] = sc[k] = 0.0;
+-    }
+-    float ra = g_d1[0].a - g_d0[0].a;
++    vec4 axa = (g_d1a - g_d0a) * m, axb = (g_d1b - g_d0b) * m;
++    float la = dot(axa, axa), lb = dot(axb, axb);
++    axa *= la > 0.0 ? 1.0 / la : 0.0;
++    axb *= lb > 0.0 ? 1.0 / lb : 0.0;
++    vec4 s0a = vec4(0.0), s0b = vec4(0.0), s1a = vec4(0.0), s1b = vec4(0.0);
++    float saa = 0.0, sab = 0.0, sba = 0.0, sbb = 0.0, sca = 0.0, scb = 0.0;
++    float ra = g_d1a.a - g_d0a.a;
+     ra = ra != 0.0 ? 1.0 / ra : 0.0;
+     vec4 al = vec4(0.0); /* dual: alpha's sums (y * y, y * x, x * x, y * a), x * a in a1 */
+     float a1 = 0.0;
+@@ -257,16 +268,24 @@
+     uint pos = 0u;
+     for (uint p = 0u; p < 16u; p++) {
+         uint part = (g_apart >> p) & 1u;
+-        vec4 v = vec4(g_px[p]), a = g_d0[part], b = g_d1[part];
+-        uint k = astc_wq(wb, dot((v - a) * m, ax[part]));
++        vec4 v = vec4(px(p)), a = part == 0u ? g_d0a : g_d0b, b = part == 0u ? g_d1a : g_d1b;
++        uint k = astc_wq(wb, dot((v - a) * m, part == 0u ? axa : axb));
+         float x = astc_w(wb, k) / 64.0, y = 1.0 - x;
+         vec4 d = (v - mix(a, b, x)) * m + (v - a) * rest;
+         e += dot(d, d);
+-        sa[part] += y * y;
+-        sb[part] += y * x;
+-        sc[part] += x * x;
+-        s0[part] += y * v;
+-        s1[part] += x * v;
++        if (part == 0u) {
++            saa += y * y;
++            sba += y * x;
++            sca += x * x;
++            s0a += y * v;
++            s1a += x * v;
++        } else {
++            sab += y * y;
++            sbb += y * x;
++            scb += x * x;
++            s0b += y * v;
++            s1b += x * v;
++        }
+         astc_put64(wi, pos, wb, k);
+         pos += wb;
+         if (dual) {
+@@ -280,18 +299,24 @@
+             pos += wb;
+         }
+     }
+-    for (uint k = 0u; k < 2u; k++) {
+-        g_r0[k] = g_d0[k];
+-        g_r1[k] = g_d1[k];
+-        float det = sa[k] * sc[k] - sb[k] * sb[k];
+-        if (abs(det) < 1e-3) continue;
+-        g_r0[k] = mix(g_r0[k], clamp((sc[k] * s0[k] - sb[k] * s1[k]) / det, 0.0, 255.0), m);
+-        g_r1[k] = mix(g_r1[k], clamp((sa[k] * s1[k] - sb[k] * s0[k]) / det, 0.0, 255.0), m);
++    g_r0a = g_d0a;
++    g_r1a = g_d1a;
++    float deta = saa * sca - sba * sba;
++    if (abs(deta) >= 1e-3) {
++        g_r0a = mix(g_r0a, clamp((sca * s0a - sba * s1a) / deta, 0.0, 255.0), m);
++        g_r1a = mix(g_r1a, clamp((saa * s1a - sba * s0a) / deta, 0.0, 255.0), m);
++    }
++    g_r0b = g_d0b;
++    g_r1b = g_d1b;
++    float detb = sab * scb - sbb * sbb;
++    if (abs(detb) >= 1e-3) {
++        g_r0b = mix(g_r0b, clamp((scb * s0b - sbb * s1b) / detb, 0.0, 255.0), m);
++        g_r1b = mix(g_r1b, clamp((sab * s1b - sbb * s0b) / detb, 0.0, 255.0), m);
+     }
+     float det = al.x * al.z - al.y * al.y;
+     if (dual && abs(det) >= 1e-3) {
+-        g_r0[0].a = clamp((al.z * al.w - al.y * a1) / det, 0.0, 255.0);
+-        g_r1[0].a = clamp((al.x * a1 - al.y * al.w) / det, 0.0, 255.0);
++        g_r0a.a = clamp((al.z * al.w - al.y * a1) / det, 0.0, 255.0);
++        g_r1a.a = clamp((al.x * a1 - al.y * al.w) / det, 0.0, 255.0);
+     }
+     return e;
+ }
+@@ -305,52 +330,55 @@
+     vec4 m = rgba && !dual ? vec4(1.0) : vec4(1.0, 1.0, 1.0, 0.0);
+     bool two = seed != ~0u;
+     uint np = two ? 2u : 1u;
+-    vec4 e0[2], e1[2];
+-    e0[0] = l00;
+-    e0[1] = l01;
+-    e1[0] = l10;
+-    e1[1] = l11;
+-    for (uint k = 0u; k < 2u; k++)
+-        if (!rgba) e0[k].a = e1[k].a = 255.0;
++    vec4 e0a = l00, e0b = l01, e1a = l10, e1b = l11;
++    if (!rgba) e0a.a = e0b.a = e1a.a = e1b.a = 255.0;
+     uint nv = rgba ? 8u : 6u;
+     float best = limit;
+     for (int pass = 0; pass < 2; pass++) {
+         for (uint k = 0u; k < np; k++) {
+             /* each channel by name, as in astc_or */
+-            uvec2 a0 = astc_ep(q, e0[k].r), b0 = astc_ep(q, e1[k].r), a1 = astc_ep(q, e0[k].g),
+-                  b1 = astc_ep(q, e1[k].g), a2 = astc_ep(q, e0[k].b), b2 = astc_ep(q, e1[k].b),
+-                  a3 = astc_ep(q, e0[k].a), b3 = astc_ep(q, e1[k].a);
++            vec4 e0 = k == 0u ? e0a : e0b, e1 = k == 0u ? e1a : e1b;
++            uvec2 a0 = astc_ep(q, e0.r), b0 = astc_ep(q, e1.r), a1 = astc_ep(q, e0.g),
++                  b1 = astc_ep(q, e1.g), a2 = astc_ep(q, e0.b), b2 = astc_ep(q, e1.b),
++                  a3 = astc_ep(q, e0.a), b3 = astc_ep(q, e1.a);
+             uint o = k * nv;
+-            g_v[o] = a0.x;
+-            g_v[o + 1u] = b0.x;
+-            g_v[o + 2u] = a1.x;
+-            g_v[o + 3u] = b1.x;
+-            g_v[o + 4u] = a2.x;
+-            g_v[o + 5u] = b2.x;
++            v_set(o, a0.x);
++            v_set(o + 1u, b0.x);
++            v_set(o + 2u, a1.x);
++            v_set(o + 3u, b1.x);
++            v_set(o + 4u, a2.x);
++            v_set(o + 5u, b2.x);
+             if (nv == 8u) {
+-                g_v[o + 6u] = a3.x;
+-                g_v[o + 7u] = b3.x;
++                v_set(o + 6u, a3.x);
++                v_set(o + 7u, b3.x);
+             }
+-            g_d0[k] = vec4(float(a0.y), float(a1.y), float(a2.y), float(a3.y));
+-            g_d1[k] = vec4(float(b0.y), float(b1.y), float(b2.y), float(b3.y));
+-            if (!rgba) g_d0[k].a = g_d1[k].a = 255.0;
++            vec4 d0 = vec4(float(a0.y), float(a1.y), float(a2.y), float(a3.y));
++            vec4 d1 = vec4(float(b0.y), float(b1.y), float(b2.y), float(b3.y));
++            if (!rgba) d0.a = d1.a = 255.0;
+             /* A decoder blue-contracts endpoints whose second colour sums lower: swap them. */
+-            if (g_d1[k].r + g_d1[k].g + g_d1[k].b < g_d0[k].r + g_d0[k].g + g_d0[k].b) {
+-                vec4 t = g_d0[k]; g_d0[k] = g_d1[k]; g_d1[k] = t;
++            bool swap = d1.r + d1.g + d1.b < d0.r + d0.g + d0.b;
++            if (k == 0u) {
++                g_d0a = swap ? d1 : d0;
++                g_d1a = swap ? d0 : d1;
++            } else {
++                g_d0b = swap ? d1 : d0;
++                g_d1b = swap ? d0 : d1;
++            }
++            if (swap) {
+                 for (uint c = 0u; 2u * c < nv; c++) {
+-                    uint x = g_v[k * nv + 2u * c];
+-                    g_v[k * nv + 2u * c] = g_v[k * nv + 2u * c + 1u];
+-                    g_v[k * nv + 2u * c + 1u] = x;
++                    uint x = v_get(k * nv + 2u * c);
++                    v_set(k * nv + 2u * c, v_get(k * nv + 2u * c + 1u));
++                    v_set(k * nv + 2u * c + 1u, x);
+                 }
+             }
+         }
+-        if (!two) { g_d0[1] = g_d0[0]; g_d1[1] = g_d1[0]; }
++        if (!two) { g_d0b = g_d0a; g_d1b = g_d1a; }
+         uvec2 wi;
+         float e = astc_weights(m, dual, wb, wi);
+-        e0[0] = g_r0[0];
+-        e0[1] = g_r0[1];
+-        e1[0] = g_r1[0];
+-        e1[1] = g_r1[1];
++        e0a = g_r0a;
++        e0b = g_r0b;
++        e1a = g_r1a;
++        e1b = g_r1b;
+         if (e < best) {
+             best = e;
+             /* block mode: 4x4 weights (A = 2, B = 0), range R/H, D for the second plane */
+@@ -399,12 +427,12 @@
+ {
+     bool alpha = false, same = true;
+     for (uint p = 0u; p < 16u; p++) {
+-        alpha = alpha || g_px[p].a != 255;
++        alpha = alpha || (g_px[p] >> 24) != 255u;
+         same = same && g_px[p] == g_px[0];
+     }
+     if (same) {
+         /* one colour: a void-extent block, the colour in UNORM16 */
+-        uvec4 c = uvec4(g_px[0]) * 257u;
++        uvec4 c = uvec4(px(0u)) * 257u;
+         return uvec4(0xfffffdfcu, 0xffffffffu, c.r | (c.g << 16), c.b | (c.a << 16));
+     }
+     g_apart = 0u;
+@@ -426,8 +454,8 @@
+         astc_line(vec4(1.0, 1.0, 1.0, 0.0), 0u, d0[0], d1[0]);
+         float amin = 255.0, amax = 0.0;
+         for (uint p = 0u; p < 16u; p++) {
+-            amin = min(amin, float(g_px[p].a));
+-            amax = max(amax, float(g_px[p].a));
++            amin = min(amin, float(g_px[p] >> 24));
++            amax = max(amax, float(g_px[p] >> 24));
+         }
+         d0[0].a = amin;
+         d1[0].a = amax;

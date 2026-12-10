@@ -1,0 +1,38 @@
+MobileGlues: what it made of the game's textures, in bytes, for Pocket Foundry's GL layer.
+
+The layer counts the game's GPU memory from its calls, and so counted the formats the game asked for: Factorio's icons
+as an RGBA8 atlas 8192 wide and its mipmaps, 108 MB on a Mali-like desktop run with Low sprites, where MobileGlues keeps
+them as ASTC 4x4, 27 MB; BC1 atlases at half of the ASTC 4x4 kept. mg_texture_bytes() gives the bytes of the levels
+MobileGlues made, which it already kept for its log, and the layer counts those when it finds it. A level's bytes now
+know the 2- and 8-byte formats: the game's 2048x2048 R16UI map was counted as 16 MB, not 8.
+
+--- a/MobileGlues-cpp/gl/bc_shadow.cpp
++++ b/MobileGlues-cpp/gl/bc_shadow.cpp
+@@ -349,9 +349,14 @@
+     case 0x93B0: case 0x93D0: return (w + 3) / 4 * ((h + 3) / 4) * 16;   // ASTC 4x4
+     case 0x9270: return (w + 3) / 4 * ((h + 3) / 4) * 8;                  // EAC R11
+     case 0x9272: return (w + 3) / 4 * ((h + 3) / 4) * 16;                 // EAC RG11
+-    case GL_R8: case GL_RED: return w * h;
+-    case GL_RG8: case GL_RG: return w * h * 2;
++    case GL_R8: case GL_RED: case GL_R8UI: case GL_R8I: return w * h;
++    case GL_RG8: case GL_RG: case GL_R16UI: case GL_R16I: case GL_R16F: case GL_RG8UI: case GL_RG8I: case GL_RGB565:
++    case GL_RGBA4: case GL_RGB5_A1: case GL_DEPTH_COMPONENT16:
++        return w * h * 2;
+     case GL_RGB8: case GL_SRGB8: case GL_RGB: return w * h * 3;
++    case GL_RGBA16F: case GL_RGBA16UI: case GL_RGBA16I: case GL_RG32F: case GL_RG32UI: case GL_RG32I: case GL_RGB16F:
++        return w * h * 8;
++    case GL_RGBA32F: case GL_RGBA32UI: case GL_RGBA32I: case GL_RGB32F: return w * h * 16;
+     default: return w * h * 4;
+     }
+ }
+@@ -1307,3 +1312,10 @@
+ }
+ 
+ } // extern "C"
++
++// What MobileGlues made of the game's textures, for Pocket Foundry's GL layer to count: the game's own calls say RGBA
++// for an icon atlas kept as ASTC, a quarter of that, and BC1 for a level kept as ASTC 4x4, twice that.
++extern "C" __attribute__((visibility("default"))) size_t mg_texture_bytes(void) {
++    std::lock_guard<std::mutex> guard(made_lock);
++    return made_bytes;
++}
