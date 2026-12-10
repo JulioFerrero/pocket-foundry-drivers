@@ -1,0 +1,11 @@
+{
+  "name": "PanVK-kbase keeps the GPU on the Mali-G610 with Light loading",
+  "about": "With Light loading, which keeps Factorio's textures at 4096 or less, the tiler heap filled up while sprites loaded and the GPU was lost (\"CSF group 0 tiler heap OOM\"), with a 400 MB heap and an 800 MB one alike. Incremental rendering, which PanVK-kbase 26.3.1 has off for the Mali-G615 MC2, draws a full heap out and goes on: on the Xiaomi 12T the game loads with Light loading on and off, at the same 62 FPS on a save.",
+  "drivers": ["panvk-kbase-26"],
+  "gpus": ["*Mali-G610*"],
+  "env": {"PANVK_KBASE_TILER_IR": "1"},
+  "tested": [
+    {"phone": "Xiaomi 12T", "gpu": "Mali-G610 MC6", "android": 15, "result": "plays",
+     "fps": "62 (a save, Low sprites, Light loading on and off)", "app": "0.9.7-beta.12", "date": "2026-12-10"}
+  ]
+}
