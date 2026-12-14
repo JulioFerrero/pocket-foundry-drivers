@@ -23,6 +23,7 @@
   "build": {
     "packages": [
       "libegl-dev",
+      "libvulkan-dev",
       "libgles-dev",
       "libx11-dev",
       "libxcb1-dev",
