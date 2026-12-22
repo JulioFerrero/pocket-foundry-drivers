@@ -1,0 +1,376 @@
+diff --git a/MobileGlues-cpp/gl/buffer.cpp b/MobileGlues-cpp/gl/buffer.cpp
+index de1a7c9..a1e37ea 100644
+--- a/MobileGlues-cpp/gl/buffer.cpp
++++ b/MobileGlues-cpp/gl/buffer.cpp
+@@ -10,7 +10,10 @@
+ #include <mutex>
+ #include <memory>
+ #include <ska/flat_hash_map.hpp>
++#include <algorithm>
+ #include <array>
++#include <cstdlib>
++#include <cstring>
+ #include "texture.h"
+ 
+ #define DEBUG 0
+@@ -37,6 +40,29 @@ static GLint maxArrayId = 0;
+ 
+ namespace {
+ 
++struct stream_copy_t {
++    GLuint real = 0;
++    char* memory = nullptr;
++    GLsync drawn = nullptr;
++};
++
++struct stream_t {
++    bool appended = false;
++    bool refused = false;
++    GLuint original = 0;
++    GLsizeiptr size = 0;
++    size_t current = 0;
++    std::vector<stream_copy_t> copies;
++};
++
++struct attribute_source_t {
++    GLuint buffer = 0;
++    GLuint real = 0;
++    GLintptr offset = 0;
++    GLsizei stride = 0;
++};
++using attribute_sources_t = std::array<attribute_source_t, 16>;
++
+ struct buffer_group_state_t { // shared across a share group
+     std::vector<GLuint> gen_buffers;
+     std::vector<char> gen_buffer_exists;
+@@ -44,6 +70,7 @@ struct buffer_group_state_t { // shared across a share group
+     std::vector<size_t> buffer_datasize;
+     // Given new storage by glBufferData(NULL) and not written since: see glMapBufferRange.
+     std::vector<char> buffer_orphaned;
++    ska::flat_hash_map<GLuint, std::unique_ptr<stream_t>> streams;
+ };
+ 
+ struct buffer_ctx_state_t { // private to one context
+@@ -51,6 +78,7 @@ struct buffer_ctx_state_t { // private to one context
+     std::vector<char> gen_array_exists;
+     std::vector<GLuint> free_array_ids;
+     std::vector<GLuint> element_array_buffer_per_vao;
++    std::vector<attribute_sources_t> attribute_sources;
+     std::array<GLuint, 13> bound_buffers{};
+ };
+ 
+@@ -226,6 +254,183 @@ static bool take_buffer_orphaned(GLuint buffer) {
+     return true;
+ }
+ 
++static const size_t STREAM_COPIES = 4;
++static const GLsizeiptr STREAM_LARGEST = 16 << 20;
++
++static bool streams_possible() {
++    static const bool possible = [] {
++        const char* asked = getenv("MG_STREAMS");
++        const char* gpu = reinterpret_cast<const char*>(GLES.glGetString(GL_RENDERER));
++        if (asked ? strcmp(asked, "1") != 0 : !(gpu && strstr(gpu, "PowerVR"))) return false;
++        const bool found = GLES.glBufferStorageEXT && GLES.glBindVertexBuffer && GLES.glFenceSync &&
++                           GLES.glClientWaitSync && GLES.glDeleteSync;
++        if (!found) fprintf(stderr, "MobileGlues: the driver can't keep buffers mapped\n");
++        return found;
++    }();
++    return possible;
++}
++
++static stream_t* find_stream(GLuint buffer) {
++    if (g_bg->streams.empty()) return nullptr;
++    const auto it = g_bg->streams.find(buffer);
++    return it == g_bg->streams.end() ? nullptr : it->second.get();
++}
++
++static stream_t* active_stream(GLenum target) {
++    if (target != GL_ARRAY_BUFFER) return nullptr;
++    stream_t* stream = find_stream(find_bound_buffer_by_target(target));
++    return stream && !stream->copies.empty() ? stream : nullptr;
++}
++
++static void point_attributes(GLuint array) {
++    if (g_bg->streams.empty() || array >= g_bc->attribute_sources.size()) return;
++    attribute_sources_t& sources = g_bc->attribute_sources[array];
++    for (GLuint i = 0; i < sources.size(); ++i) {
++        attribute_source_t& source = sources[i];
++        if (!source.buffer) continue;
++        const GLuint real = find_real_buffer(source.buffer);
++        if (!real || real == source.real) continue;
++        GLES.glBindVertexBuffer(i, real, source.offset, source.stride);
++        source.real = real;
++    }
++}
++
++static void remember_attribute(GLuint index, GLsizei stride, const void* pointer) {
++    if (!streams_possible() || index >= std::tuple_size<attribute_sources_t>::value) return;
++    if (g_bc->attribute_sources.size() <= bound_array) g_bc->attribute_sources.resize(bound_array + 1);
++    const GLuint buffer = find_bound_buffer_by_target(GL_ARRAY_BUFFER);
++    g_bc->attribute_sources[bound_array][index] = {buffer, find_real_buffer(buffer),
++                                                   reinterpret_cast<GLintptr>(pointer), stride};
++}
++
++static GLsizei packed_size(GLint size, GLenum type) {
++    switch (type) {
++    case GL_BYTE:
++    case GL_UNSIGNED_BYTE:
++        return size;
++    case GL_SHORT:
++    case GL_UNSIGNED_SHORT:
++    case GL_HALF_FLOAT:
++        return size * 2;
++    case GL_INT_2_10_10_10_REV:
++    case GL_UNSIGNED_INT_2_10_10_10_REV:
++        return 4;
++    default:
++        return size * 4;
++    }
++}
++
++static void drop_copies(GLuint buffer, stream_t& stream) {
++    for (attribute_sources_t& sources : g_bc->attribute_sources)
++        for (attribute_source_t& source : sources)
++            if (source.buffer == buffer) source.real = 0;
++    for (stream_copy_t& copy : stream.copies) {
++        if (copy.drawn) GLES.glDeleteSync(copy.drawn);
++        GLES.glDeleteBuffers(1, &copy.real);
++    }
++    stream.copies.clear();
++    stream.current = 0;
++}
++
++static void use_storage(GLuint buffer, GLuint real) {
++    modify_buffer(buffer, real);
++    GLES.glBindBuffer(GL_ARRAY_BUFFER, real);
++    point_attributes(bound_array);
++}
++
++static void stop_stream(GLuint buffer, stream_t& stream) {
++    if (stream.copies.empty()) return;
++    drop_copies(buffer, stream);
++    use_storage(buffer, stream.original);
++}
++
++static void forget_stream(GLuint buffer) {
++    stream_t* stream = find_stream(buffer);
++    if (!stream) return;
++    if (!stream->copies.empty()) {
++        drop_copies(buffer, *stream);
++        modify_buffer(buffer, stream->original);
++    }
++    g_bg->streams.erase(buffer);
++}
++
++static bool add_copy(stream_t& stream) {
++    stream_copy_t copy;
++    const GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
++    GLES.glGenBuffers(1, &copy.real);
++    GLES.glBindBuffer(GL_ARRAY_BUFFER, copy.real);
++    GLES.glBufferStorageEXT(GL_ARRAY_BUFFER, stream.size, nullptr, access | GL_DYNAMIC_STORAGE_BIT);
++    copy.memory = static_cast<char*>(GLES.glMapBufferRange(GL_ARRAY_BUFFER, 0, stream.size, access));
++    if (!copy.memory) {
++        fprintf(stderr, "MobileGlues: the driver won't keep a buffer of %zu KB mapped (GL error 0x%x)\n",
++                (size_t)stream.size / 1024, GLES.glGetError());
++        while (GLES.glGetError() != GL_NO_ERROR) {}
++        GLES.glDeleteBuffers(1, &copy.real);
++        return false;
++    }
++    stream.copies.push_back(copy);
++    return true;
++}
++
++static bool drawn_already(stream_copy_t& copy, GLuint64 timeout) {
++    if (!copy.drawn) return true;
++    const GLenum state = GLES.glClientWaitSync(copy.drawn, timeout ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, timeout);
++    if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) return false;
++    GLES.glDeleteSync(copy.drawn);
++    copy.drawn = nullptr;
++    return true;
++}
++
++static bool next_copy(GLuint buffer, stream_t& stream, GLsizeiptr size) {
++    if (!stream.copies.empty() && stream.size != size) stop_stream(buffer, stream);
++    if (stream.copies.empty()) {
++        stream.size = size;
++        stream.original = find_real_buffer(buffer);
++        if (!add_copy(stream)) return false;
++        fprintf(stderr, "MobileGlues: buffer %u is written every frame, so its %zu KB stay mapped\n", buffer,
++                (size_t)size / 1024);
++    } else {
++        stream.copies[stream.current].drawn = GLES.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++        const size_t next = (stream.current + 1) % stream.copies.size();
++        if (drawn_already(stream.copies[next], 0)) {
++            stream.current = next;
++        } else if (stream.copies.size() < STREAM_COPIES && add_copy(stream)) {
++            std::rotate(stream.copies.begin() + next, stream.copies.end() - 1, stream.copies.end());
++            stream.current = next;
++        } else {
++            if (!drawn_already(stream.copies[next], 1000000000ULL)) return false;
++            stream.current = next;
++        }
++    }
++    use_storage(buffer, stream.copies[stream.current].real);
++    return true;
++}
++
++static bool stream_new_storage(GLenum target, GLsizeiptr size, const void* data) {
++    if (target != GL_ARRAY_BUFFER || g_bg->streams.empty()) return false;
++    const GLuint buffer = find_bound_buffer_by_target(target);
++    stream_t* stream = find_stream(buffer);
++    if (!stream) return false;
++    if (!data && size > 0 && size <= STREAM_LARGEST && stream->appended && !stream->refused) {
++        if (next_copy(buffer, *stream, size)) return true;
++        stream->refused = true;
++    }
++    if (stream->copies.empty()) GLES.glBindBuffer(target, find_real_buffer(buffer));
++    else stop_stream(buffer, *stream);
++    return false;
++}
++
++static void note_append(GLenum target, GLintptr offset, GLbitfield access) {
++    if (target != GL_ARRAY_BUFFER || offset == 0 || !(access & GL_MAP_UNSYNCHRONIZED_BIT) ||
++        (access & GL_MAP_READ_BIT) || !streams_possible())
++        return;
++    const GLuint buffer = find_bound_buffer_by_target(target);
++    if (!buffer) return;
++    std::unique_ptr<stream_t>& stream = g_bg->streams[buffer];
++    if (!stream) stream = std::make_unique<stream_t>();
++    stream->appended = true;
++}
++
+ static inline int binding_target_to_index(GLenum target) {
+     switch (target) {
+     case GL_ARRAY_BUFFER:
+@@ -506,6 +711,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
+         if (buffers[i] != 0 && find_bound_buffer(GL_PARAMETER_BUFFER_BINDING) == buffers[i]) {
+             set_bound_buffer_by_target(GL_PARAMETER_BUFFER, 0);
+         }
++        forget_stream(buffers[i]);
+         if (find_real_buffer(buffers[i])) {
+             GLuint real_buff = find_real_buffer(buffers[i]);
+             GLES.glDeleteBuffers(1, &real_buff);
+@@ -1034,6 +1240,10 @@ void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage
+     LOG()
+     LOG_D("glBufferData, target = %s, size = %d, data = 0x%x, usage = %s", glEnumToString(target), size, data,
+           glEnumToString(usage))
++    if (stream_new_storage(target, size, data)) {
++        set_buffer_data_size(find_bound_buffer_by_target(target), size);
++        return;
++    }
+     borrowed_target_t t(target);
+     GLES.glBufferData(t.target, size, data, usage);
+     set_buffer_data_size(find_bound_buffer_by_target(target), size);
+@@ -1072,6 +1282,7 @@ void* glMapBuffer(GLenum target, GLenum access) {
+     LOG()
+     LOG_D("glMapBuffer, target = %s, access = %s", glEnumToString(target), glEnumToString(access))
+     take_buffer_orphaned(find_bound_buffer_by_target(target));
++    if (stream_t* stream = active_stream(target)) return stream->copies[stream->current].memory;
+     if (g_gles_caps.GL_OES_mapbuffer) {
+         borrowed_target_t t(target);
+         return GLES.glMapBufferOES(t.target, access);
+@@ -1119,6 +1330,8 @@ extern "C"
+ 
+ void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
+     LOG()
++    if (stream_t* stream = active_stream(target)) return stream->copies[stream->current].memory + offset;
++    note_append(target, offset, access);
+     // Factorio gives its vertex buffers new storage with glBufferData(NULL) at the start of each frame, then appends
+     // to them with maps that don't wait for the GPU. On an Adreno 830, with the GPU still drawing the frame before,
+     // those writes landed in the storage it was reading: sprites from elsewhere in the atlases and black squares on
+@@ -1136,6 +1349,7 @@ void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitf
+ GLboolean glUnmapBuffer(GLenum target) {
+     LOG()
+     LOG_D("%s(%s)", __func__, glEnumToString(target));
++    if (active_stream(target)) return GL_TRUE;
+     borrowed_target_t t(target);
+     if (g_gles_caps.GL_OES_mapbuffer) return GLES.glUnmapBuffer(t.target);
+ 
+@@ -1184,9 +1398,25 @@ void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
+             CHECK_GL_ERROR
+         }
+         remove_array(arrays[i]);
++        if (arrays[i] < g_bc->attribute_sources.size()) g_bc->attribute_sources[arrays[i]] = {};
+     }
+ }
+ 
++void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
++                           const void* pointer) {
++    LOG()
++    GLES.glVertexAttribPointer(index, size, type, normalized, stride, pointer);
++    remember_attribute(index, stride ? stride : packed_size(size, type), pointer);
++    CHECK_GL_ERROR
++}
++
++void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void* pointer) {
++    LOG()
++    GLES.glVertexAttribIPointer(index, size, type, stride, pointer);
++    remember_attribute(index, stride ? stride : packed_size(size, type), pointer);
++    CHECK_GL_ERROR
++}
++
+ GLboolean glIsVertexArray(GLuint array) {
+     LOG()
+     LOG_D("glIsVertexArray(%d)", array)
+@@ -1217,5 +1447,6 @@ void glBindVertexArray(GLuint array) {
+     }
+     LOG_D("glBindVertexArray: %d -> %d", array, real_array)
+     GLES.glBindVertexArray(real_array);
++    point_attributes(array);
+     CHECK_GL_ERROR
+ }
+diff --git a/MobileGlues-cpp/gl/buffer.h b/MobileGlues-cpp/gl/buffer.h
+index 56f487c..bb680d1 100644
+--- a/MobileGlues-cpp/gl/buffer.h
++++ b/MobileGlues-cpp/gl/buffer.h
+@@ -101,6 +101,12 @@ extern "C"
+     GLAPI GLAPIENTRY void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset,
+                                               GLintptr writeOffset, GLsizeiptr size);
+ 
++    GLAPI GLAPIENTRY void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
++                                                GLsizei stride, const void* pointer);
++
++    GLAPI GLAPIENTRY void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride,
++                                                 const void* pointer);
++
+     GLAPI GLAPIENTRY void glGenVertexArrays(GLsizei n, GLuint* arrays);
+ 
+     GLAPI GLAPIENTRY void glDeleteVertexArrays(GLsizei n, const GLuint* arrays);
+diff --git a/MobileGlues-cpp/gl/gl_native.cpp b/MobileGlues-cpp/gl/gl_native.cpp
+index ea6e6dc..fbd894a 100644
+--- a/MobileGlues-cpp/gl/gl_native.cpp
++++ b/MobileGlues-cpp/gl/gl_native.cpp
+@@ -156,7 +156,7 @@ NATIVE_FUNCTION_HEAD(void, glVertexAttrib3f, GLuint index, GLfloat x, GLfloat y,
+ NATIVE_FUNCTION_HEAD(void, glVertexAttrib3fv, GLuint index, const GLfloat *v) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttrib3fv, index,v)
+ NATIVE_FUNCTION_HEAD(void, glVertexAttrib4f, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttrib4f, index,x,y,z,w)
+ NATIVE_FUNCTION_HEAD(void, glVertexAttrib4fv, GLuint index, const GLfloat *v) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttrib4fv, index,v)
+-NATIVE_FUNCTION_HEAD(void, glVertexAttribPointer, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttribPointer, index,size,type,normalized,stride,pointer)
++//NATIVE_FUNCTION_HEAD(void, glVertexAttribPointer, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttribPointer, index,size,type,normalized,stride,pointer)
+ //NATIVE_FUNCTION_HEAD(void, glViewport, GLint x, GLint y, GLsizei width, GLsizei height) NATIVE_FUNCTION_END_NO_RETURN(void, glViewport, x,y,width,height)
+ //NATIVE_FUNCTION_HEAD(void, glReadBuffer, GLenum src) NATIVE_FUNCTION_END_NO_RETURN(void, glReadBuffer, src)
+ // NATIVE_FUNCTION_HEAD(void, glDrawRangeElements, GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) NATIVE_FUNCTION_END_NO_RETURN(void, glDrawRangeElements, mode,start,end,count,type,indices)   // moved to gl/drawing.cpp: honours GL_PRIMITIVE_RESTART
+@@ -196,7 +196,7 @@ NATIVE_FUNCTION_HEAD(void, glEndTransformFeedback) NATIVE_FUNCTION_END_NO_RETURN
+ //NATIVE_FUNCTION_HEAD(void, glBindBufferBase, GLenum target, GLuint index, GLuint buffer) NATIVE_FUNCTION_END_NO_RETURN(void, glBindBufferBase, target,index,buffer)
+ NATIVE_FUNCTION_HEAD(void, glTransformFeedbackVaryings, GLuint program, GLsizei count, const GLchar *const*varyings, GLenum bufferMode) NATIVE_FUNCTION_END_NO_RETURN(void, glTransformFeedbackVaryings, program,count,varyings,bufferMode)
+ NATIVE_FUNCTION_HEAD(void, glGetTransformFeedbackVarying, GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, GLchar *name) NATIVE_FUNCTION_END_NO_RETURN(void, glGetTransformFeedbackVarying, program,index,bufSize,length,size,type,name)
+-NATIVE_FUNCTION_HEAD(void, glVertexAttribIPointer, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttribIPointer, index,size,type,stride,pointer)
++//NATIVE_FUNCTION_HEAD(void, glVertexAttribIPointer, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttribIPointer, index,size,type,stride,pointer)
+ NATIVE_FUNCTION_HEAD(void, glGetVertexAttribIiv, GLuint index, GLenum pname, GLint *params) NATIVE_FUNCTION_END_NO_RETURN(void, glGetVertexAttribIiv, index,pname,params)
+ NATIVE_FUNCTION_HEAD(void, glGetVertexAttribIuiv, GLuint index, GLenum pname, GLuint *params) NATIVE_FUNCTION_END_NO_RETURN(void, glGetVertexAttribIuiv, index,pname,params)
+ NATIVE_FUNCTION_HEAD(void, glVertexAttribI4i, GLuint index, GLint x, GLint y, GLint z, GLint w) NATIVE_FUNCTION_END_NO_RETURN(void, glVertexAttribI4i, index,x,y,z,w)
+diff --git a/MobileGlues-cpp/gles/loader.cpp b/MobileGlues-cpp/gles/loader.cpp
+index 30ea373..fc93229 100644
+--- a/MobileGlues-cpp/gles/loader.cpp
++++ b/MobileGlues-cpp/gles/loader.cpp
+@@ -670,6 +670,10 @@ void init_target_gles() {
+     INIT_GLES_FUNC(glTexStorage3DMultisample)
+     INIT_GLES_FUNC(glMapBufferRange)
+     INIT_GLES_FUNC(glBufferStorageEXT)
++    if (GLES.glBufferStorageEXT == nullptr) {
++        if (auto lookup = (void* (*)(const char*))proc_address(egl, "eglGetProcAddress"))
++            GLES.glBufferStorageEXT = (glBufferStorageEXT_PTR)lookup("glBufferStorageEXT");
++    }
+     INIT_GLES_FUNC(glGetQueryObjectivEXT)
+     INIT_GLES_FUNC(glGetQueryObjecti64vEXT)
+     INIT_GLES_FUNC(glBindFragDataLocationEXT)

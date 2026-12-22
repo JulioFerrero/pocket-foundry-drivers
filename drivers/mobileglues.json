@@ -1,7 +1,7 @@
 {
   "name": "Phone's OpenGL ES",
   "kind": "gles",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "about": "The phone's own OpenGL ES driver, without Zink or Vulkan: MobileGL-Dev's MobileGlues, made for Minecraft, turns the game's OpenGL into it, through libhybris.",
   "madeBy": "MobileGL-Dev",
   "licence": "LGPL-2.1",
@@ -46,7 +46,8 @@
       "patches/mobileglues-bc4-bc5-as-eac.patch",
       "patches/mobileglues-encoder-batches.patch",
       "patches/mobileglues-half-atlases.patch",
-      "patches/mobileglues-rgba-as-astc.patch"
+      "patches/mobileglues-rgba-as-astc.patch",
+      "patches/mobileglues-streams-stay-mapped.patch"
     ],
     "licences": [
       "LICENSE",
@@ -57,6 +58,16 @@
     ]
   },
   "tested": [
+    {
+      "phone": "Pixel 10",
+      "gpu": "PowerVR D-Series DXT-48-1536",
+      "android": 17,
+      "version": "2.3.1",
+      "result": "plays",
+      "fps": "60",
+      "app": "0.9.9-beta.3",
+      "date": "2026-12-22"
+    },
     {
       "phone": "vivo X200 Ultra",
       "gpu": "Adreno 830",
